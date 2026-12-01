@@ -13,7 +13,6 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import AsyncIterator
-
 from vault import config
 from vault.service import VaultService, get_service
 
@@ -35,7 +34,6 @@ def _relative(service: VaultService, raw: str) -> str | None:
         rel = Path(raw).relative_to(service.root).as_posix()
     except ValueError:
         return None
-    # Скрытое (.git, .trash, временные файлы записи) индекс не интересует.
     if not rel or any(part.startswith(".") for part in rel.split("/")):
         return None
     return rel
@@ -78,8 +76,6 @@ async def _background(service: VaultService) -> None:
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001
-        # Нет watchfiles, кончились inotify-дескрипторы, сетевой том без
-        # уведомлений — переходим на опрос, а не остаёмся без обновлений.
         log.exception("vault: слежение за файлами недоступно, перехожу на опрос")
     await _poll_files(service)
 

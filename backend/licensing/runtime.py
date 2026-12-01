@@ -1,11 +1,9 @@
 """Mode B (remote execution) engine.
 
-For each ``execute`` call: decrypt the license's effective files (cached with a
-short TTL), mount them as a natural package, resolve ``entrypoint``
-(``module.func``), run it under a timeout, and return a JSON-serialisable
-result. Because the mount uses process-global package names, executions are
-**serialised** and the mount is torn down after each call — trading throughput
-for correctness/isolation, which is the right call for the optional Mode B.
+Each ``execute`` call mounts the license's cached sources as a natural package
+in a dedicated worker, resolves ``entrypoint`` (``module.func``), and returns
+a JSON result within a timeout. Calls are serialised within each API process
+to bound concurrent worker resource consumption.
 
 Caches are invalidated immediately on suspend/revoke (``invalidate_license``)
 and on file/override changes (``invalidate_project`` / ``invalidate_license``).
@@ -15,17 +13,20 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import inspect
-import json
 import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any
-
-from licensing.executor import ExecutionError, ExecutionTimeout, default_executor
+from functools import partial
+from licensing.executor import (
+    EntrypointError,
+    ExecutionError,
+    ExecutionTimeout,
+    default_executor,
+    invoke_project,
+)
 from licensing.models import LicProjectFile
-from licensing.virtual_package import VirtualPackage
+from typing import Any
 
 
 def _int_env(name: str, default: int) -> int:
@@ -37,10 +38,6 @@ def _int_env(name: str, default: int) -> int:
 
 CACHE_TTL_SECONDS = _int_env("LICENSING_RUNTIME_CACHE_TTL", 300)
 EXEC_TIMEOUT_SECONDS = float(_int_env("LICENSING_EXEC_TIMEOUT", 5))
-
-
-class EntrypointError(Exception):
-    """Bad entrypoint format or target does not exist."""
 
 
 class ModuleDisabledError(Exception):
@@ -112,59 +109,19 @@ class ProjectRuntime:
                 raise ModuleDisabledError(module_dotted)
             raise EntrypointError(f"Unknown module: {module_dotted}")
 
-        # Serialise mounts: natural top-level names are process-global.
+        invoke = partial(invoke_project, cached.sources, module_dotted, attr, args)
         async with self._exec_lock:
-            return await asyncio.to_thread(
-                self._mount_and_run, dict(cached.sources), module_dotted, attr, args, timeout
-            )
-
-    def _mount_and_run(
-        self,
-        sources: dict[str, str],
-        module_dotted: str,
-        attr: str,
-        args: dict[str, Any],
-        timeout: float,
-    ) -> Any:
-        vp = VirtualPackage(sources)
-        vp.install()
-        try:
-            def invoke() -> Any:
-                module = vp.import_module(module_dotted)
-                func = getattr(module, attr, None)
-                if func is None or not callable(func):
-                    raise EntrypointError(f"Unknown entrypoint: {module_dotted}.{attr}")
-                result = func(**args)
-                if inspect.isawaitable(result):
-                    result = asyncio.run(result)
-                _ensure_json_serialisable(result)
-                return result
-
-            try:
-                return self._executor.run(invoke, timeout).value
-            except (ExecutionTimeout, EntrypointError, ModuleDisabledError, ExecutionError):
-                raise
-            except BaseException as exc:  # noqa: BLE001 - a bug in the owner's code
-                raise ExecutionError(str(exc) or exc.__class__.__name__, exc)
-        finally:
-            vp.uninstall()
+            result = await self._executor.run_async(invoke, timeout)
+            return result.value
 
 
 def _split_entrypoint(entrypoint: str) -> tuple[str, str]:
-    entrypoint = (entrypoint or "").strip()
-    if "." not in entrypoint:
-        raise EntrypointError("Entrypoint must be 'module.function'")
     module_dotted, _, attr = entrypoint.rpartition(".")
-    if not module_dotted or not attr:
-        raise EntrypointError("Entrypoint must be 'module.function'")
+    if not module_dotted or any(
+        not name.isidentifier() or name.startswith("_") for name in entrypoint.split(".")
+    ):
+        raise EntrypointError("Entrypoint must use public Python names in 'module.function' form")
     return module_dotted, attr
-
-
-def _ensure_json_serialisable(value: Any) -> None:
-    try:
-        json.dumps(value)
-    except (TypeError, ValueError) as exc:
-        raise ExecutionError(f"Entrypoint result is not JSON-serialisable: {exc}") from exc
 
 
 runtime = ProjectRuntime()

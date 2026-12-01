@@ -1,6 +1,6 @@
 import { vaultApi } from './vault-api.js';
 
-const MERMAID_URL = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';
+const MERMAID_URL = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs';
 
 let mermaidPromise = null;
 let mermaidCounter = 0;
@@ -10,7 +10,7 @@ function loadMermaid() {
         mermaidPromise = import(MERMAID_URL).then((module) => {
             const mermaid = module.default;
             // strict: в подписях диаграмм не исполняется HTML и нет кликов-скриптов.
-            mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' });
+            mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', htmlLabels: false });
             return mermaid;
         });
         mermaidPromise.catch(() => { mermaidPromise = null; });
@@ -26,6 +26,9 @@ function renderMath(root) {
             window.katex.render(source, el, {
                 displayMode: el.classList.contains('math-block'),
                 throwOnError: false,
+                trust: false,
+                maxExpand: 1000,
+                maxSize: 50,
             });
         } catch {
             el.textContent = source;
@@ -62,8 +65,12 @@ async function renderMermaid(root) {
         try {
             mermaidCounter += 1;
             const { svg } = await mermaid.render(`vault-mermaid-${mermaidCounter}`, code.textContent);
-            holder.innerHTML = svg;
-            pre.replaceWith(holder);
+            const fragment = window.DOMPurify.sanitize(svg, {
+                USE_PROFILES: { svg: true, svgFilters: true },
+                RETURN_DOM_FRAGMENT: true,
+            });
+            holder.append(fragment);
+            if (holder.querySelector('svg')) pre.replaceWith(holder);
         } catch {
             pre.classList.add('vault-mermaid-error');
         }
@@ -98,8 +105,18 @@ function decorateLinks(root) {
  * Возвращает функцию очистки (отзывает object URL картинок).
  */
 export function renderPreview(container, html) {
-    // Сервер уже прогнал HTML через nh3; DOMPurify — второй рубеж на клиенте.
-    container.innerHTML = window.DOMPurify ? window.DOMPurify.sanitize(html) : html;
+    const purifier = window.DOMPurify;
+    if (!purifier?.sanitize || purifier.isSupported === false) {
+        console.error('DOMPurify unavailable. Rendering the Vault preview as text.');
+        container.textContent = html;
+        return () => {};
+    }
+    container.replaceChildren(purifier.sanitize(html, {
+        USE_PROFILES: { html: true },
+        FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'button', 'select'],
+        FORBID_ATTR: ['style'],
+        RETURN_DOM_FRAGMENT: true,
+    }));
     const objectUrls = [];
     renderMath(container);
     highlightCode(container);

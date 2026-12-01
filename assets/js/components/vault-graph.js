@@ -106,6 +106,7 @@ function enableNavigation(svg, viewport, controls, width, height) {
     const lifecycle = new AbortController();
     const signal = lifecycle.signal;
     const pointers = new Map();
+    const reset = controls.querySelector('[data-zoom="reset"]');
     let x = 0;
     let y = 0;
     let scale = 1;
@@ -116,6 +117,11 @@ function enableNavigation(svg, viewport, controls, width, height) {
 
     function redraw() {
         viewport.setAttribute('transform', `translate(${x} ${y}) scale(${scale})`);
+        const percent = `${Math.round(scale * 100)}%`;
+        if (reset.textContent !== percent) {
+            reset.textContent = percent;
+            reset.setAttribute('aria-label', `Масштаб ${percent}. Сбросить масштаб`);
+        }
     }
 
     function zoom(factor, anchor, destination = anchor) {

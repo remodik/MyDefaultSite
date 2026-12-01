@@ -6,11 +6,9 @@ files under their **natural** top-level package names via a custom
 ``from economy.helpers import bonus`` resolves exactly as it would from a real
 package — which is the requirement: intra-project imports must "just work".
 
-This loader backs Mode B (server-side remote execution). Because natural
-top-level names are process-global, the runtime serialises Mode B executions
-and purges the mount afterwards (see ``runtime.py``); two projects that both
-contain a top-level ``utils`` therefore never collide. The ``licensed_loader``
-client ships its own, single-tenant variant for Mode A.
+Mode B mounts each project in its own worker, so natural top-level names stay
+local to that invocation. The ``licensed_loader`` client ships its own,
+single-tenant variant for Mode A.
 """
 
 from __future__ import annotations
@@ -19,11 +17,8 @@ import importlib
 import importlib.abc
 import importlib.util
 import sys
-import threading
 from types import ModuleType
 from typing import Iterable
-
-_lock = threading.Lock()
 
 
 def natural_module_name(relative_path: str) -> tuple[str, bool]:
@@ -36,8 +31,8 @@ def natural_module_name(relative_path: str) -> tuple[str, bool]:
     path = relative_path.replace("\\", "/").strip("/")
     if not path.endswith(".py"):
         raise ValueError(f"Not a Python file: {relative_path!r}")
-    if path.endswith("__init__.py"):
-        dotted = path[: -len("/__init__.py")].replace("/", ".") if "/" in path else ""
+    if path == "__init__.py" or path.endswith("/__init__.py"):
+        dotted = "" if path == "__init__.py" else path.removesuffix("/__init__.py").replace("/", ".")
         is_package = True
     else:
         dotted = path[: -len(".py")].replace("/", ".")
@@ -52,29 +47,31 @@ def _parent_prefixes(dotted: str) -> list[str]:
 
 
 class _InMemoryLoader(importlib.abc.Loader):
-    def __init__(self, source: str, is_package: bool) -> None:
+    def __init__(self, source: str, loaded: dict[str, ModuleType]) -> None:
         self._source = source
-        self._is_package = is_package
+        self._loaded = loaded
 
     def create_module(self, spec):  # noqa: D401 - importlib protocol
         return None
 
     def exec_module(self, module: ModuleType) -> None:
+        self._loaded[module.__name__] = module
         origin = getattr(module.__spec__, "origin", None) or module.__name__
         code = compile(self._source, origin, "exec")
         exec(code, module.__dict__)  # noqa: S102 - the owner's own code
 
 
 class _MetaFinder(importlib.abc.MetaPathFinder):
-    def __init__(self, modules: dict[str, tuple[str, bool]]) -> None:
+    def __init__(self, modules: dict[str, tuple[str, bool]], loaded: dict[str, ModuleType]) -> None:
         self._modules = modules
+        self._loaded = loaded
 
     def find_spec(self, fullname: str, path: Iterable[str] | None = None, target=None):
         entry = self._modules.get(fullname)
         if entry is None:
             return None
         source, is_package = entry
-        loader = _InMemoryLoader(source, is_package)
+        loader = _InMemoryLoader(source, self._loaded)
         spec = importlib.util.spec_from_loader(
             fullname, loader, origin=f"<licensed:{fullname}>", is_package=is_package
         )
@@ -90,8 +87,9 @@ class VirtualPackage:
         # dotted name -> (source, is_package)
         self._modules: dict[str, tuple[str, bool]] = {}
         self._top_level: set[str] = set()
+        self._loaded: dict[str, ModuleType] = {}
         self._build(sources)
-        self._finder = _MetaFinder(self._modules)
+        self._finder = _MetaFinder(self._modules, self._loaded)
         self._installed = False
 
     def _build(self, sources: dict[str, str]) -> None:
@@ -101,8 +99,6 @@ class VirtualPackage:
                 continue
             self._modules[dotted] = (source, is_pkg)
             self._top_level.add(dotted.split(".")[0])
-        # Synthesise namespace packages for any intermediate dir lacking
-        # an __init__.py, so deep imports still resolve.
         synthetic: dict[str, tuple[str, bool]] = {}
         for name in list(self._modules):
             for prefix in _parent_prefixes(name):
@@ -115,31 +111,23 @@ class VirtualPackage:
     def top_level_names(self) -> set[str]:
         return set(self._top_level)
 
-    def install(self, front: bool = False) -> None:
-        with _lock:
-            if self._installed:
-                return
-            if front:
-                sys.meta_path.insert(0, self._finder)
-            else:
-                sys.meta_path.append(self._finder)
-            self._installed = True
+    def install(self) -> None:
+        if self._installed:
+            return
+        sys.meta_path.append(self._finder)
+        self._installed = True
 
     def uninstall(self) -> None:
-        with _lock:
-            if self._finder in sys.meta_path:
-                sys.meta_path.remove(self._finder)
-            self._installed = False
-            for name in list(sys.modules):
-                top = name.split(".")[0]
-                if name in self._modules or top in self._top_level:
-                    # Only purge modules we own (loaded by our loader) or their
-                    # synthesized packages.
-                    mod = sys.modules.get(name)
-                    spec = getattr(mod, "__spec__", None)
-                    origin = getattr(spec, "origin", "") or ""
-                    if name in self._modules or origin.startswith("<licensed:"):
-                        del sys.modules[name]
+        if self._finder in sys.meta_path:
+            sys.meta_path.remove(self._finder)
+        self._installed = False
+        for name, module in tuple(self._loaded.items()):
+            if sys.modules.get(name) is module:
+                del sys.modules[name]
+        self._loaded.clear()
+
+    def owns_module(self, dotted: str, module: ModuleType) -> bool:
+        return self._loaded.get(dotted) is module
 
     def import_module(self, dotted: str) -> ModuleType:
         return importlib.import_module(dotted)

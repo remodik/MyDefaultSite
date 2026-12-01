@@ -1,0 +1,103 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: site
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d site"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PYTHON_DOTENV_DISABLED: "1"
+      WATCHFILES_FORCE_POLLING: "true"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run --locked ruff check backend/
+      - name: Run backend tests with Redis integration
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+          uv run --locked pytest backend/tests/
+      - name: Check SQLite migrations
+        env:
+          DATABASE_URL: sqlite+aiosqlite:////tmp/site-ci.db
+        run: |
+          uv run --locked alembic upgrade head
+          uv run --locked alembic current --check-heads
+          uv run --locked alembic check
+      - name: Check PostgreSQL migrations without SSL
+        env:
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/site?sslmode=disable&application_name=site-ci
+        run: |
+          uv run --locked alembic upgrade head
+          uv run --locked alembic current --check-heads
+          uv run --locked alembic check
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.10"
+          python-version: "3.12"
+      - run: uv sync --locked
+      - name: Validate vercel.json and build the frontend
+        run: |
+          curl --retry 3 -fsSLo "$RUNNER_TEMP/vercel.schema.json" https://openapi.vercel.sh/vercel.json
+          # Validate the project against the published schema. Some unrelated
+          # properties in that schema use keywords from later JSON Schema drafts.
+          uv run --locked python - "$RUNNER_TEMP/vercel.schema.json" <<'PYTHON'
+          import json
+          import sys
+          from pathlib import Path
+          from jsonschema.validators import validator_for
+
+          schema = json.loads(Path(sys.argv[1]).read_text())
+          validator_for(schema)(schema).validate(json.loads(Path("vercel.json").read_text()))
+          PYTHON
+          node -p "require('./vercel.json').installCommand" | sh -e
+          node -p "require('./vercel.json').buildCommand" | sh -e
+          diff -u <(printf 'assets\nindex.html\n') <(ls -A dist)
+          test -s dist/assets/js/vendor/file-tree.js
+          test -z "$(find dist \( -name '.env*' -o -name backend -o -name alembic -o -name scripts -o -name licensed_loader -o -name Dockerfile -o -name pyproject.toml \) -print)"
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t mydefaultsite:ci .
+      - name: Verify the container user, default port and migrations
+        run: |
+          test "$(docker run --rm mydefaultsite:ci id -un)" = appuser
+          docker run -d --name site-ci -p 127.0.0.1:8000:8000 \
+            -e SECRET_KEY=synthetic-docker-test-key-at-least-32-characters \
+            -e LICENSE_ADMIN_SECRET=synthetic-docker-license-admin-key \
+            -e VAULT_WATCH=off mydefaultsite:ci
+          trap 'docker logs site-ci && docker rm -f site-ci' EXIT
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8000/api/health
+          docker exec site-ci alembic current --check-heads

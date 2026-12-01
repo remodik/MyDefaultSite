@@ -8,8 +8,8 @@ licensed Python projects to clients (bot buyers) in two modes:
   This is the primary, fully-supported mode.
 * **Mode B (remote)** — the client sends a call (entrypoint + args) to the
   server, the code runs server-side, and only the result comes back. The
-  source never leaves the server. This is an optional extension with a
-  deliberately simple in-process sandbox (see ``executor.py``).
+  source never leaves the server. This optional extension runs each call in
+  a separate worker process (see ``executor.py``).
 
 All tables live under the ``lic_`` prefix to avoid colliding with the
 site's pre-existing ``projects`` / ``files`` / ``licenses`` tables.

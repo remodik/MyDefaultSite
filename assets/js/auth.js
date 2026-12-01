@@ -1,55 +1,55 @@
-const AUTH_TOKEN_KEY = "auth_token";
-const USER_KEY = "user";
+import { authApi } from './api.js';
 
-export function getToken() {
-  return localStorage.getItem(AUTH_TOKEN_KEY);
-}
-
-export function setToken(token) {
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
-}
-
-export function removeToken() {
-  localStorage.removeItem(AUTH_TOKEN_KEY);
-}
+let currentUser = null;
+let sessionVersion = 0;
 
 export function getUser() {
-  const userStr = localStorage.getItem(USER_KEY);
-  if (userStr) {
-    try {
-      return JSON.parse(userStr);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-export function setUser(user) {
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
-}
-
-export function removeUser() {
-  localStorage.removeItem(USER_KEY);
+    return currentUser;
 }
 
 export function isAuthenticated() {
-  return !!getToken();
+    return currentUser !== null;
 }
 
 export function isAdmin() {
-  const user = getUser();
-  return user?.role === "admin";
+    return currentUser?.role === 'admin';
 }
 
-export function login(token, user) {
-  setToken(token);
-  setUser(user);
-  window.dispatchEvent(new CustomEvent("auth-changed"));
+function setCurrentUser(user) {
+    ++sessionVersion;
+    currentUser = user;
+    window.dispatchEvent(new CustomEvent('auth-changed'));
 }
 
-export function logout() {
-  removeToken();
-  removeUser();
-  window.dispatchEvent(new CustomEvent("auth-changed"));
+export async function initializeAuth() {
+    const version = sessionVersion;
+    try {
+        localStorage.removeItem('auth_token');
+        localStorage.removeItem('user');
+    } catch { }
+    const user = await authApi.getMe({
+        expireSession: false,
+        signal: AbortSignal.timeout(10000),
+    }).catch(() => null);
+    if (version === sessionVersion) setCurrentUser(user);
+}
+
+export async function login() {
+    const version = ++sessionVersion;
+    const user = await authApi.getMe();
+    if (version === sessionVersion) setCurrentUser(user);
+    return user;
+}
+
+export async function logout() {
+    await authApi.logout();
+    setCurrentUser(null);
+}
+
+if (typeof window !== 'undefined') {
+    window.addEventListener('auth-expired', () => {
+        if (!isAuthenticated()) return;
+        setCurrentUser(null);
+        if (window.location.pathname !== '/login') window.location.replace('/login');
+    });
 }

@@ -1,4 +1,4 @@
-"""Bounded in-process throttling for login and MCP."""
+"""Bounded in-process throttling for MCP."""
 
 import ipaddress
 import os

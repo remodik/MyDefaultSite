@@ -8,12 +8,12 @@ from uuid import uuid4
 
 import httpx
 
-
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://remod3.ru")
 
 YOOKASSA_API_URL = "https://api.yookassa.ru/v3"
+YOOKASSA_CURRENCY = "RUB"
 YOOKASSA_MAX_ATTEMPTS = 3
 YOOKASSA_TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 
@@ -129,11 +129,6 @@ async def _request(
                 )
                 continue
 
-            # GET безопасно повторять.
-            #
-            # POST создания платежа тоже можно повторить,
-            # потому что на всех попытках используется один
-            # и тот же Idempotence-Key.
             if (
                 response.status_code in _RETRYABLE_STATUS_CODES
                 and attempt < YOOKASSA_MAX_ATTEMPTS
@@ -164,8 +159,6 @@ async def _request(
 
             return payload
 
-    # Сюда выполнение дойти не должно,
-    # но оставляем страховку для type checker/runtime.
     raise YooKassaUnavailableError(
         "Не удалось выполнить запрос к ЮKassa"
     )
@@ -183,7 +176,7 @@ async def create_payment(
     payload = {
         "amount": {
             "value": f"{int(amount)}.00",
-            "currency": "RUB",
+            "currency": YOOKASSA_CURRENCY,
         },
         "capture": True,
         "confirmation": {
@@ -197,9 +190,6 @@ async def create_payment(
         },
     }
 
-    # ВАЖНО:
-    # ключ создаётся один раз на всю операцию.
-    # При retry остаётся тем же самым.
     idempotence_key = str(uuid4())
 
     payment = await _request(
@@ -242,8 +232,6 @@ async def fetch_payment(
             "payment_id не может быть пустым"
         )
 
-    # quote не позволяет подставить произвольный path
-    # через поддельный webhook.
     escaped_payment_id = quote(
         payment_id,
         safe="",
@@ -261,12 +249,6 @@ async def fetch_payment(
 
     amount = payment.get("amount")
 
-    amount_value = (
-        amount.get("value")
-        if isinstance(amount, dict)
-        else None
-    )
-
     return {
         "id": str(
             payment.get("id")
@@ -276,9 +258,7 @@ async def fetch_payment(
             payment.get("status")
             or ""
         ),
-        "paid": bool(
-            payment.get("paid", False)
-        ),
+        "paid": payment.get("paid") is True,
         "metadata": dict(metadata),
-        "amount_value": amount_value,
+        "amount": amount if isinstance(amount, dict) else {},
     }

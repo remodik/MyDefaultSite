@@ -22,5 +22,9 @@ class ServerUnavailable(LicensedLoaderError):
     """The licensing server could not be reached after retries."""
 
 
+class InvalidServerResponse(ServerUnavailable):
+    """The licensing server returned an invalid response."""
+
+
 class DecryptionError(LicensedLoaderError):
     """The project archive could not be decrypted with this license key."""

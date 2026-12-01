@@ -1,7 +1,9 @@
 {
   "version": 2,
-  "buildCommand": "node scripts/inject-config.js",
-  "outputDirectory": ".",
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm ci --prefix frontend --include=dev",
+  "buildCommand": "node scripts/build-frontend.js",
+  "outputDirectory": "dist",
   "rewrites": [
     {
       "source": "/api/:path*",
@@ -19,6 +21,15 @@
   "headers": [
     {
       "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com/ajax/libs/prism/1.30.0/ https://cdn.jsdelivr.net/npm/marked@18.4.0/lib/marked.umd.min.js https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/ https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/ https://esm.sh https://accounts.google.com/gsi/client; script-src-attr 'none'; style-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://accounts.google.com/gsi/style; font-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; connect-src 'self' https://licensing.remod3.ru wss://licensing.remod3.ru https://accounts.google.com/gsi/; img-src 'self' https: data: blob:; media-src 'self' https: data: blob:; frame-src 'self' https://licensing.remod3.ru https://accounts.google.com/gsi/; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        }
+      ]
+    },
+    {
+      "source": "/assets/:path*",
       "headers": [
         {
           "key": "Cache-Control",

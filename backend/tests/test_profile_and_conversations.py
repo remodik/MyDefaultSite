@@ -3,12 +3,19 @@ import unittest
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete
-
+from core.config import ACCESS_TOKEN_EXPIRE_MINUTES
+from core.security import create_access_token, get_password_hash
+from database import (
+    Conversation,
+    DirectMessage,
+    User,
+    UserProfile,
+    async_session_factory,
+    engine,
+)
 from fastapi.testclient import TestClient
-
-from database import Conversation, DirectMessage, User, UserProfile, async_session_factory, engine
-from server import ACCESS_TOKEN_EXPIRE_MINUTES, app, create_access_token, get_password_hash
+from server import app
+from sqlalchemy import delete
 
 
 class ProfileAndConversationApiTests(unittest.TestCase):

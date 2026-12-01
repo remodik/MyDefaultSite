@@ -2,23 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
-
+from typing import Any, Callable
 from vault import agents
 from vault.paths import VaultPathError
 from vault.service import VaultError, dumps, get_service
 
-# Жёсткий потолок тела запроса до разбора; точный лимит (VAULT_MAX_NOTE_BYTES)
-# проверяет сервис.
 MAX_BODY_CHARS = 8 * 1024 * 1024
-
-# Cloudflare рвёт соединение, по которому долго ничего не идёт: пинг-комментарий
-# каждые 15 секунд держит SSE-поток живым.
 SSE_PING_SECONDS = 15
 
 vault_router = APIRouter(prefix="/api/vault", tags=["vault"])
@@ -31,7 +24,6 @@ class NoteCreate(BaseModel):
 
 class NoteUpdate(BaseModel):
     content: str = Field(max_length=MAX_BODY_CHARS)
-    # Хэш версии, открытой в редакторе: защищает от затирания чужой правки.
     expected_hash: str | None = Field(default=None, max_length=64)
 
 
@@ -142,8 +134,6 @@ def attach_routes(app, get_current_admin: Callable[..., Any]) -> None:
             abs_path = await get_service().attachment_path(path)
         except (VaultError, VaultPathError) as exc:
             raise http_error(exc) from exc
-        # SVG может нести скрипт: nosniff + CSP не дают исполнить его, даже если
-        # файл откроют напрямую по ссылке.
         return FileResponse(
             abs_path,
             headers={

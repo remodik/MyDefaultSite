@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import hmac
+import io
+import logging
 import os
+import re
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile
+from typing import Any, BinaryIO
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from PIL import Image
 from automute.models import AutoMuteLog, AutoMutePurchase
 from automute.schemas import (
     AdminAutoMutePurchaseResponse,
@@ -23,31 +24,87 @@ from automute.schemas import (
     SubscriptionStatusResponse,
 )
 from automute.utils import PLAN_DAYS, PLAN_PRICES
+from core.limiter import limiter
+from core.security import get_current_admin, get_current_user_model
+from core.time import utc_now
 from database import User, get_session
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from image_uploads import IMAGE_UPLOAD_OPENAPI, image_upload, verified_image
 from license.models import License
 from license.utils import (
     dt_to_iso,
     generate_license_key,
     hmac_sha256_hex,
     sign_response,
+    signed_response,
 )
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-limiter = Limiter(key_func=get_remote_address)
-
+logger = logging.getLogger(__name__)
 automute_router = APIRouter(prefix="/api/automute", tags=["automute"])
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
-SCREENSHOTS_DIR = BASE_DIR / "uploads" / "automute_screenshots"
-SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+SCREENSHOTS_DIR = BACKEND_DIR / "data" / "automute_screenshots"
+LEGACY_SCREENSHOTS_DIR = BACKEND_DIR.parent / "uploads" / "automute_screenshots"
+LEGACY_SCREENSHOT_PREFIX = "/uploads/automute_screenshots/"
+SCREENSHOT_HEADERS = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
 
 MAX_SCREENSHOT_BYTES = 4 * 1024 * 1024
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+def _screenshot_url(log_id: int) -> str:
+    return f"/api/automute/log/{log_id}/screenshot"
+
+
+def _prepare_screenshot(file: BinaryIO) -> Image.Image:
+    with verified_image(file) as source:
+        mode = "RGBA" if "A" in source.getbands() or "transparency" in source.info else "RGB"
+        image = source.convert(mode)
+    image.info.clear()
+    return image
+
+
+def _save_screenshot(file: BinaryIO, log_id: int) -> None:
+    image = _prepare_screenshot(file)
+    SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with NamedTemporaryFile(dir=SCREENSHOTS_DIR, delete=False) as temporary:
+        path = Path(temporary.name)
+        try:
+            image.save(temporary, format="PNG")
+            temporary.close()
+            path.replace(SCREENSHOTS_DIR / f"{log_id}.png")
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def _safe_screenshot_path(root: Path, relative: Path) -> Path:
+    try:
+        base = root.resolve()
+        path = base / relative
+        if path.is_relative_to(base) and path.resolve() == path and path.is_file():
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise HTTPException(status_code=404, detail="Скриншот не найден")
+
+
+def _read_legacy_screenshot(log_id: int, relative: str) -> bytes:
+    path = Path(relative)
+    if len(path.parts) not in (1, 2) or not re.fullmatch(rf"{log_id}_[0-9a-f]{{8}}\.png", path.name):
+        raise HTTPException(status_code=404, detail="Скриншот не найден")
+    path = _safe_screenshot_path(LEGACY_SCREENSHOTS_DIR, path)
+    try:
+        with path.open("rb") as file:
+            if os.fstat(file.fileno()).st_size > MAX_SCREENSHOT_BYTES:
+                raise HTTPException(status_code=413, detail="Файл слишком большой")
+            image = _prepare_screenshot(file)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Скриншот не найден") from None
+    with io.BytesIO() as output:
+        image.save(output, format="PNG")
+        return output.getvalue()
 
 
 def _purchase_to_dict(p: AutoMutePurchase) -> dict[str, Any]:
@@ -65,17 +122,10 @@ def _purchase_to_dict(p: AutoMutePurchase) -> dict[str, Any]:
 
 
 def _verify_mod_signature(payload: dict[str, Any], received_sign: str) -> bool:
-    expected = sign_response({k: v for k, v in payload.items() if k != "sign"})
-    if len(expected) != len(received_sign):
-        return False
-    diff = 0
-    for a, b in zip(expected, received_sign):
-        diff |= ord(a) ^ ord(b)
-    return diff == 0
+    return received_sign.isascii() and hmac.compare_digest(sign_response(payload), received_sign)
 
 
 def attach_routes(app) -> None:
-    from server import get_current_admin, get_current_user_model
 
     @automute_router.post(
         "/subscribe",
@@ -114,7 +164,7 @@ def attach_routes(app) -> None:
             status="pending",
             sbp_comment=None,
             yookassa_payment_id=None,
-            created_at=datetime.now(),
+            created_at=utc_now(),
         )
         session.add(purchase)
         await session.commit()
@@ -163,7 +213,7 @@ def attach_routes(app) -> None:
 
         active: License | None = None
         latest: License | None = None
-        now = datetime.now()
+        now = utc_now()
         for lic in licenses:
             if latest is None:
                 latest = lic
@@ -209,29 +259,31 @@ def attach_routes(app) -> None:
         current_user: User = Depends(get_current_user_model),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
+        owner_filter = AutoMuteLog.user_id == current_user.id
+        total = await session.scalar(select(func.count()).select_from(AutoMuteLog).where(owner_filter))
         result = await session.execute(
             select(AutoMuteLog)
-            .where(AutoMuteLog.user_id == current_user.id)
-            .order_by(AutoMuteLog.triggered_at.desc())
+            .where(owner_filter)
+            .order_by(AutoMuteLog.triggered_at.desc(), AutoMuteLog.id.desc())
             .offset(offset)
             .limit(limit)
         )
         logs = result.scalars().all()
         items = [
             {
-                "id": l.id,
-                "server_address": l.server_address,
-                "player_name": l.player_name,
-                "category_name": l.category_name,
-                "word": l.word,
-                "command": l.command,
-                "triggered_message": l.triggered_message,
-                "screenshot_url": l.screenshot_url,
-                "triggered_at": dt_to_iso(l.triggered_at),
+                "id": entry.id,
+                "server_address": entry.server_address,
+                "player_name": entry.player_name,
+                "category_name": entry.category_name,
+                "word": entry.word,
+                "command": entry.command,
+                "triggered_message": entry.triggered_message,
+                "screenshot_url": _screenshot_url(entry.id) if entry.screenshot_url else None,
+                "triggered_at": dt_to_iso(entry.triggered_at),
             }
-            for l in logs
+            for entry in logs
         ]
-        return {"items": items, "total": len(items)}
+        return {"items": items, "total": total}
 
     @automute_router.post(
         "/log",
@@ -244,10 +296,9 @@ def attach_routes(app) -> None:
         body: ModLogSubmitRequest,
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        payload = body.model_dump(exclude={"sign"})
+        payload = body.model_dump(exclude={"sign"}, exclude_unset=True)
         if not _verify_mod_signature(payload, body.sign):
-            resp = {"success": False, "log_id": None, "message": "Bad signature"}
-            return {**resp, "sign": sign_response(resp)}
+            return signed_response({"success": False, "log_id": None, "message": "Bad signature"})
 
         lic_result = await session.execute(
             select(License)
@@ -259,10 +310,9 @@ def attach_routes(app) -> None:
             .limit(1)
         )
         lic = lic_result.scalars().first()
-        now = datetime.now()
+        now = utc_now()
         if not lic or not lic.expires_at or lic.expires_at < now:
-            resp = {"success": False, "log_id": None, "message": "Лицензия не активна"}
-            return {**resp, "sign": sign_response(resp)}
+            return signed_response({"success": False, "log_id": None, "message": "Лицензия не активна"})
 
         log = AutoMuteLog(
             user_id=lic.user_id,
@@ -280,30 +330,30 @@ def attach_routes(app) -> None:
         await session.commit()
         await session.refresh(log)
 
-        resp = {"success": True, "log_id": log.id, "message": "ok"}
-        return {**resp, "sign": sign_response(resp)}
+        return signed_response({"success": True, "log_id": log.id, "message": "ok"})
 
     @automute_router.post(
         "/log/{log_id}/screenshot",
         summary="Загрузка скриншота-доказательства к существующему логу",
+        openapi_extra=IMAGE_UPLOAD_OPENAPI,
     )
     @limiter.limit("60/minute")
     async def _upload_screenshot(
         request: Request,
         log_id: int,
         hwid: str = Query(..., min_length=8, max_length=256),
-        sign: str = Query(..., min_length=64, max_length=64),
-        file: UploadFile = File(...),
+        signature: str | None = Header(None, alias="X-Automute-Signature"),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        expected = hmac_sha256_hex(f"{hwid}|{log_id}")
-        if len(expected) != len(sign):
+        legacy_signature = signature is None and os.getenv("AUTOMUTE_ALLOW_LEGACY_QUERY_SIGNATURE", "").lower() == "true"
+        if legacy_signature:
+            signature = request.query_params.get("sign")
+        if signature is None or not signature.isascii() or not hmac.compare_digest(
+            hmac_sha256_hex(f"{hwid}|{log_id}"), signature,
+        ):
             raise HTTPException(status_code=403, detail="Bad signature")
-        diff = 0
-        for a, b in zip(expected, sign):
-            diff |= ord(a) ^ ord(b)
-        if diff != 0:
-            raise HTTPException(status_code=403, detail="Bad signature")
+        if legacy_signature:
+            logger.warning("AutoMute accepted deprecated screenshot query signature")
 
         log = await session.get(AutoMuteLog, log_id)
         if not log:
@@ -311,27 +361,33 @@ def attach_routes(app) -> None:
         if log.hwid != hwid:
             raise HTTPException(status_code=403, detail="HWID не совпадает")
 
-        data = await file.read()
-        if not data:
-            raise HTTPException(status_code=400, detail="Пустой файл")
-        if len(data) > MAX_SCREENSHOT_BYTES:
-            raise HTTPException(status_code=413, detail="Файл слишком большой")
+        async with image_upload(request, MAX_SCREENSHOT_BYTES) as file:
+            await asyncio.to_thread(_save_screenshot, file, log_id)
 
-        ext = ".png"
-        filename = f"{log_id}_{uuid.uuid4().hex[:8]}{ext}"
-        target_dir = SCREENSHOTS_DIR
-        if log.user_id:
-            target_dir = SCREENSHOTS_DIR / log.user_id
-            target_dir.mkdir(parents=True, exist_ok=True)
-        path = target_dir / filename
-        path.write_bytes(data)
+        url = _screenshot_url(log_id)
+        if log.screenshot_url != url:
+            log.screenshot_url = url
+            await session.commit()
+        return {"success": True, "url": url}
 
-        rel_url = f"/uploads/automute_screenshots/{log.user_id}/{filename}" if log.user_id \
-            else f"/uploads/automute_screenshots/{filename}"
-        log.screenshot_url = rel_url
-        await session.commit()
+    @automute_router.get("/log/{log_id}/screenshot", summary="Скачать приватный скриншот")
+    async def _download_screenshot(
+        log_id: int,
+        current_user: User = Depends(get_current_user_model),
+        session: AsyncSession = Depends(get_session),
+    ) -> Response:
+        log = await session.get(AutoMuteLog, log_id)
+        if not log or not log.screenshot_url or (log.user_id != current_user.id and current_user.role != "admin"):
+            raise HTTPException(status_code=404, detail="Скриншот не найден")
 
-        return {"success": True, "url": rel_url}
+        if log.screenshot_url == _screenshot_url(log_id):
+            path = _safe_screenshot_path(SCREENSHOTS_DIR, Path(f"{log_id}.png"))
+            return FileResponse(path, media_type="image/png", headers=SCREENSHOT_HEADERS)
+        if log.screenshot_url.startswith(LEGACY_SCREENSHOT_PREFIX):
+            relative = log.screenshot_url.removeprefix(LEGACY_SCREENSHOT_PREFIX)
+            png = await asyncio.to_thread(_read_legacy_screenshot, log_id, relative)
+            return Response(png, media_type="image/png", headers=SCREENSHOT_HEADERS)
+        raise HTTPException(status_code=404, detail="Скриншот не найден")
 
     @automute_router.get(
         "/admin/purchases",
@@ -384,7 +440,7 @@ def attach_routes(app) -> None:
             raise HTTPException(status_code=400, detail="Покупка отменена")
 
         days = PLAN_DAYS[purchase.plan]
-        now = datetime.now()
+        now = utc_now()
         expires = now + timedelta(days=days)
 
         for _ in range(10):
@@ -436,7 +492,7 @@ def attach_routes(app) -> None:
             raise HTTPException(status_code=400, detail="Покупка уже подтверждена")
 
         purchase.status = "cancelled"
-        purchase.completed_at = datetime.now()
+        purchase.completed_at = utc_now()
         await session.commit()
         await session.refresh(purchase)
 

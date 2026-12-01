@@ -19,7 +19,6 @@ export function openVaultSettings() {
             <div id="vault-issued" hidden>Скопируйте токен: после закрытия он больше не показывается.
                 <input class="vault-input" readonly aria-label="Новый токен" autocomplete="off">
             </div>
-            <p id="vault-settings-error" role="alert"></p>
             </section>
             <section class="vault-settings-section">
                 <h4>Токены</h4>
@@ -29,10 +28,7 @@ export function openVaultSettings() {
                 <h4>Ожидают одобрения</h4>
                 <div id="vault-pending-list" class="vault-settings-list"></div>
             </section>
-            <section class="vault-settings-section">
-                <h4>Журнал изменений</h4>
-                <ul id="vault-activity-list" class="vault-settings-list"></ul>
-            </section>`,
+            <p id="vault-settings-error" role="alert"></p>`,
     });
     const host = document.getElementById(`modal-${id}`);
     if (!host) return;
@@ -60,7 +56,7 @@ export function openVaultSettings() {
     }
 
     async function load() {
-        const [settings, activity] = await Promise.all([vaultApi.settings(), vaultApi.activity()]);
+        const settings = await vaultApi.settings();
         if (!host.isConnected) return;
         const tokens = find('#vault-token-list');
         tokens.replaceChildren();
@@ -101,16 +97,6 @@ export function openVaultSettings() {
             button(row, 'Отклонить', async () => { await vaultApi.decide(req.id, false); await load(); });
         }
         if (!settings.pending.length) pending.textContent = 'Нет ожидающих запросов';
-        const log = find('#vault-activity-list');
-        log.replaceChildren();
-        for (const entry of activity) {
-            const stamp = new Date(Number(entry.time) * 1000).toLocaleString();
-            const row = node('li', '', log);
-            node('div', entry.message, row);
-            const meta = node('small', `${entry.author} · ${stamp} · `, row);
-            node('code', entry.sha.slice(0, 8), meta).title = entry.sha;
-        }
-        if (!activity.length) node('li', 'Пока нет коммитов', log);
     }
 
     const form = find('#vault-token-form');

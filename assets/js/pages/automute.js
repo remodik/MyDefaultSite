@@ -2,7 +2,7 @@ import { automuteApi } from '../api.js';
 import { isAuthenticated } from '../auth.js';
 import { router } from '../router.js';
 import { showModal, closeModal } from '../components/modal.js';
-import { escapeHtml, formatDateTime, showToast } from '../utils.js';
+import { escapeHtml, formatDateTime, safeRedirect, showToast } from '../utils.js';
 
 const PLANS = [
     { id: '1d', label: '1 день', price: 19, badge: 'Попробовать', accent: 'discord-blurple' },
@@ -11,22 +11,23 @@ const PLANS = [
 ];
 
 let subscription = null;
+let activeView = null;
 
 function planCard(plan) {
     return `
         <article class="v1-card v1-plan-card">
             <div class="v1-actions v1-actions-between">
-                <h3 class="v1-card-h">${plan.label}</h3>
-                <span class="v1-badge v1-badge-info">${plan.badge}</span>
+                <h3 class="v1-card-h">${escapeHtml(String(plan.label))}</h3>
+                <span class="v1-badge v1-badge-info">${escapeHtml(String(plan.badge))}</span>
             </div>
-            <div class="v1-price">${plan.price} <span>₽</span></div>
+            <div class="v1-price">${escapeHtml(String(plan.price))} <span>₽</span></div>
             <ul class="v1-check-list">
                 <li><i class="fas fa-check"></i>Безлимит категорий</li>
                 <li><i class="fas fa-check"></i>Логи нарушений на сервере</li>
                 <li><i class="fas fa-check"></i>Скриншоты-доказательства</li>
                 <li><i class="fas fa-check"></i>Чёрный/белый список</li>
             </ul>
-            <button class="v1-btn v1-btn-primary automute-buy-btn" data-plan="${plan.id}">
+            <button class="v1-btn v1-btn-primary automute-buy-btn" data-plan="${escapeHtml(String(plan.id))}" ${activeView?.isPurchasing ? 'disabled' : ''}>
                 <i class="fas fa-shopping-cart"></i>
                 Купить
             </button>
@@ -55,10 +56,10 @@ function renderSubscriptionStatus() {
                         </h3>
                         <p class="v1-muted">
                             Тариф: <strong>${escapeHtml(subscription.plan || '?')}</strong>
-                            · истекает ${formatDateTime(expiresIso)}
+                            · истекает ${escapeHtml(formatDateTime(expiresIso))}
                         </p>
                         <p class="v1-muted">
-                            Осталось: <strong>${days}д ${hours}ч</strong>
+                            Осталось: <strong>${escapeHtml(String(days))}д ${escapeHtml(String(hours))}ч</strong>
                         </p>
                     </div>
                     <div class="v1-key-block">
@@ -84,7 +85,7 @@ function renderSubscriptionStatus() {
                     Ожидает подтверждения админом
                 </h3>
                 <p class="v1-muted">
-                    Тариф ${escapeHtml(p.plan)} · ${p.amount} ₽ ·
+                    Тариф ${escapeHtml(p.plan)} · ${escapeHtml(String(p.amount))} ₽ ·
                     комментарий: <code>${escapeHtml(p.sbp_comment || '')}</code>
                 </p>
             </div>
@@ -107,13 +108,13 @@ function renderSubscriptionStatus() {
 }
 
 function showSbpModal(sbp) {
-    showModal({
+    const modalId = showModal({
         title: 'Оплата через СБП',
         size: 'md',
         content: `
             <div class="v1-vstack">
                 <p class="v1-muted">
-                    Переведите <strong>${sbp.amount} ₽</strong>
+                    Переведите <strong>${escapeHtml(String(sbp.amount))} ₽</strong>
                     на <strong>${escapeHtml(sbp.phone)}</strong>
                     (${escapeHtml(sbp.bank)}) с комментарием:
                 </p>
@@ -135,58 +136,78 @@ function showSbpModal(sbp) {
         `,
     });
 
-    setTimeout(() => {
-        const close = document.getElementById('automute-close-sbp');
-        const copy = document.getElementById('automute-copy-sbp');
-        if (close) close.addEventListener('click', closeModal);
-        if (copy) {
-            copy.addEventListener('click', async () => {
-                try {
-                    await navigator.clipboard.writeText(copy.dataset.comment);
-                    showToast('Комментарий скопирован', 'success');
-                } catch {
-                    showToast('Не удалось скопировать', 'error');
-                }
-            });
+    const overlay = document.getElementById(`modal-${modalId}`);
+    const close = overlay?.querySelector('#automute-close-sbp');
+    const copy = overlay?.querySelector('#automute-copy-sbp');
+    close?.addEventListener('click', closeModal);
+    copy?.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(copy.dataset.comment);
+            if (copy.isConnected) showToast('Комментарий скопирован', 'success');
+        } catch {
+            if (copy.isConnected) showToast('Не удалось скопировать', 'error');
         }
-    }, 0);
+    });
+    return modalId;
 }
 
-async function handleBuy(plan) {
+function setPurchasing(view, isPurchasing) {
+    view.isPurchasing = isPurchasing;
+    document.getElementById('automute-page')?.querySelectorAll('.automute-buy-btn').forEach((button) => {
+        button.disabled = isPurchasing;
+    });
+}
+
+async function handleBuy(view, plan) {
+    if (!view?.isMounted || view.isPurchasing) return;
     if (!isAuthenticated()) {
         showToast('Чтобы купить — авторизуйтесь', 'warning');
         router.navigate('/login');
         return;
     }
+    setPurchasing(view, true);
+    let redirecting = false;
     try {
         const res = await automuteApi.subscribe(plan);
+        if (!view.isMounted) return;
         if (res?.confirmation_url) {
+            safeRedirect(res.confirmation_url);
+            redirecting = true;
             showToast('Переходим к оплате…', 'info');
-            window.location.href = res.confirmation_url;
             return;
         }
         if (res?.sbp) {
-            showSbpModal(res.sbp);
+            view.sbpModalId = showSbpModal(res.sbp);
         } else {
             showToast('Покупка создана', 'success');
         }
-        await loadSubscription();
-        rerender();
-    } catch (e) {
-        showToast(e.message || 'Ошибка покупки', 'error');
+        await loadSubscription(view);
+    } catch (error) {
+        if (view.isMounted) showToast(error?.message || 'Ошибка покупки', 'error');
+    } finally {
+        if (view.isMounted && !redirecting) setPurchasing(view, false);
     }
 }
 
-async function loadSubscription() {
-    if (!isAuthenticated()) {
-        subscription = null;
-        return;
-    }
+async function loadSubscription(view) {
+    if (!view.isMounted) return;
+    const loadId = ++view.loadId;
+    const isCurrent = () => view.isMounted && view.loadId === loadId;
     try {
-        subscription = await automuteApi.getMySubscription();
-    } catch {
-        subscription = null;
+        const data = isAuthenticated() ? await automuteApi.getMySubscription() : null;
+        if (isCurrent()) subscription = data;
+    } catch (error) {
+        if (!isCurrent()) return;
+        if (error?.status === 404) {
+            subscription = null;
+        } else if (error?.status === 403) {
+            subscription = null;
+            showToast('Нет доступа к статусу подписки AutoMute', 'warning');
+        } else {
+            showToast('Не удалось загрузить статус подписки AutoMute', 'error');
+        }
     }
+    if (isCurrent()) rerender();
 }
 
 function rerender() {
@@ -236,8 +257,9 @@ function pageHtml() {
 }
 
 function bindHandlers() {
-    document.querySelectorAll('.automute-buy-btn').forEach((btn) => {
-        btn.addEventListener('click', () => handleBuy(btn.dataset.plan));
+    const view = activeView;
+    document.getElementById('automute-page')?.querySelectorAll('.automute-buy-btn').forEach((btn) => {
+        btn.addEventListener('click', () => handleBuy(view, btn.dataset.plan));
     });
 }
 
@@ -246,10 +268,17 @@ export function render() {
 }
 
 export async function mount() {
-    await loadSubscription();
-    rerender();
+    const view = { isMounted: true, isPurchasing: false, sbpModalId: null, loadId: 0 };
+    activeView = view;
+    await loadSubscription(view);
 }
 
 export function unmount() {
+    const view = activeView;
+    activeView = null;
+    if (view) {
+        view.isMounted = false;
+        if (view.sbpModalId && document.getElementById(`modal-${view.sbpModalId}`)) closeModal();
+    }
     subscription = null;
 }

@@ -1,5 +1,7 @@
 import { graphDialogMarkup, openGraphDialog } from '../components/vault-graph-dialog.js';
 import { openVaultSettings } from '../components/vault-settings.js';
+import { openVaultHistory } from '../components/vault-history.js';
+import { openVaultImport } from '../components/vault-import.js';
 import { drawGraph } from '../components/vault-graph.js';
 import { vaultApi, VaultApiError } from '../components/vault-api.js';
 import { renderPreview, scrollToHeading } from '../components/vault-preview.js';
@@ -34,7 +36,7 @@ const state = {
 let root = null;
 let stream;
 let graphStop;
-let closeSettings;
+let closeVaultModal;
 let graphSeq = 0;
 let refreshTimer;
 let listSeq = 0;
@@ -123,6 +125,9 @@ export function render() {
                     <button type="button" class="vault-icon-btn" id="vault-new" title="Новая заметка" aria-label="Новая заметка">
                         <i class="fas fa-plus"></i>
                     </button>
+                    <button type="button" class="vault-icon-btn" id="vault-import" title="Импорт Markdown" aria-label="Импорт Markdown">
+                        <i class="fas fa-file-import" aria-hidden="true"></i>
+                    </button>
                 </div>
                 <div class="vault-tools">
                     <select id="vault-tag-filter" class="vault-input" aria-label="Фильтр по тегу">
@@ -144,12 +149,18 @@ export function render() {
                     <button type="button" class="vault-btn vault-open-graph" id="vault-open-graph">
                         <i class="fas fa-diagram-project" aria-hidden="true"></i> Граф
                     </button>
-                    <button type="button" class="vault-icon-btn" id="vault-settings" title="Доступ агентов"
-                            aria-label="Доступ агентов"><i class="fas fa-key"></i></button>
-                    <button type="button" class="vault-icon-btn" id="vault-rename" title="Переименовать или переместить"
-                            aria-label="Переименовать или переместить"><i class="fas fa-pen"></i></button>
-                    <button type="button" class="vault-icon-btn" id="vault-trash" title="В корзину"
-                            aria-label="В корзину"><i class="fas fa-trash"></i></button>
+                    <details class="vault-actions" id="vault-actions">
+                        <summary class="vault-icon-btn" title="Действия Vault" aria-label="Действия Vault">
+                            <i class="fas fa-ellipsis" aria-hidden="true"></i>
+                        </summary>
+                        <div class="vault-action-list">
+                            <button type="button" id="vault-history"><i class="fas fa-clock-rotate-left" aria-hidden="true"></i> Журнал изменений</button>
+                            <button type="button" id="vault-settings"><i class="fas fa-key" aria-hidden="true"></i> Доступ агентов</button>
+                            <hr>
+                            <button type="button" id="vault-rename"><i class="fas fa-pen" aria-hidden="true"></i> Переименовать или переместить</button>
+                            <button type="button" id="vault-trash"><i class="fas fa-trash" aria-hidden="true"></i> В корзину</button>
+                        </div>
+                    </details>
                 </header>
                 <div class="vault-banner" id="vault-banner" hidden></div>
                 <div class="vault-body" id="vault-body"></div>
@@ -453,8 +464,8 @@ async function renderBody() {
 
     if (state.mode === 'source') {
         body.innerHTML = '<div class="vault-editor" id="vault-editor"><p class="vault-muted vault-pad">Загрузка редактора…</p></div>';
-        const seq = state.openSeq;
-        const editor = await createEditor($('#vault-editor'), {
+        const editorHost = $('#vault-editor');
+        const editor = await createEditor(editorHost, {
             doc: state.draft ?? note.content,
             onChange: (text) => {
                 state.draft = text;
@@ -465,7 +476,7 @@ async function renderBody() {
                 }
             },
         });
-        if (seq !== state.openSeq || !state.mounted || state.mode !== 'source') {
+        if (editorHost !== $('#vault-editor') || !state.mounted || state.mode !== 'source') {
             editor.destroy();  // пока редактор грузился, открыли другую заметку
             return;
         }
@@ -563,8 +574,9 @@ async function setMode(mode) {
     if (!state.current || mode === state.mode) return;
     if (mode === 'preview') {
         // Предпросмотр рисует сервер: сохраняем правку и перечитываем HTML.
+        const note = state.current;
         await flushSave();
-        if (state.dirty) return;
+        if (state.dirty || note !== state.current || state.mode === mode || !state.mounted) return;
         state.mode = mode;
         try { localStorage.setItem(LS_MODE, mode); } catch { /* не критично */ }
         await reloadCurrent();
@@ -654,7 +666,7 @@ function renameDialog() {
 function trashCurrent() {
     const note = state.current;
     if (!note) return;
-    confirmModal(`Перенести «${escapeHtml(stem(note.path))}» в корзину (.trash)?`, async () => {
+    confirmModal(`Перенести «${stem(note.path)}» в корзину (.trash)?`, async () => {
         try {
             state.dirty = false;
             await vaultApi.trashNote(note.path);
@@ -761,10 +773,35 @@ export async function mount() {
     });
     on($('#vault-open-graph'), 'click', () => showGraph('all'));
     on($('#vault-expand-graph'), 'click', () => showGraph($('#vault-graph-mode').value));
-    on($('#vault-settings'), 'click', () => { closeSettings = openVaultSettings(); });
     on($('#vault-new'), 'click', () => newNoteDialog());
-    on($('#vault-rename'), 'click', renameDialog);
-    on($('#vault-trash'), 'click', trashCurrent);
+    on($('#vault-import'), 'click', () => {
+        const page = root;
+        closeVaultModal = openVaultImport(folderOf(state.current?.path || ''), () => {
+            if (root === page) void loadList();
+        });
+    });
+    const actions = $('#vault-actions');
+    const actionToggle = actions.querySelector('summary');
+    for (const [id, run] of [
+        ['vault-settings', () => { closeVaultModal = openVaultSettings(); }],
+        ['vault-history', () => { closeVaultModal = openVaultHistory(); }],
+        ['vault-rename', renameDialog],
+        ['vault-trash', trashCurrent],
+    ]) {
+        on($(`#${id}`), 'click', () => {
+            actions.open = false;
+            actionToggle.focus();
+            run();
+        });
+    }
+    on(document, 'click', (event) => {
+        if (!actions.contains(event.target)) actions.open = false;
+    });
+    on(actions, 'keydown', (event) => {
+        if (event.key !== 'Escape' || !actions.open) return;
+        actions.open = false;
+        actionToggle.focus();
+    });
     on($('#vault-tag-filter'), 'change', (event) => {
         setTagFilter(event.target.value);
         void refreshLinks();
@@ -815,8 +852,8 @@ export async function mount() {
 export function unmount() {
     if ($('#vault-graph-dialog')?.open) $('#vault-graph-dialog').close();
     stream?.abort();
-    closeSettings?.();
-    closeSettings = null;
+    closeVaultModal?.();
+    closeVaultModal = null;
     clearTimeout(refreshTimer);
     graphSeq++;
     listSeq++;

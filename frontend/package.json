@@ -2,10 +2,14 @@
   "name": "remod3-portfolio",
   "version": "1.0.0",
   "scripts": {
-    "start": "npx serve ../. -l 3000 -s"
+    "prestart": "node ../scripts/build-frontend.js",
+    "start": "serve ../dist -l 3000 -s"
   },
   "dependencies": {
-    "@pierre/trees": "^1.0.0-beta.4",
-    "serve": "^14.2.5"
+    "@pierre/trees": "1.0.0-beta.4",
+    "serve": "14.2.8"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
   }
 }

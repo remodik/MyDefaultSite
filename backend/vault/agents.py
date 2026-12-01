@@ -7,21 +7,20 @@ import hashlib
 import json
 import secrets
 import uuid
-from datetime import UTC, datetime
-from typing import Any, Literal
-
-from pydantic import BaseModel, Field
-from sqlalchemy import DateTime, ForeignKey, String, Text, func, select
-from sqlalchemy.orm import Mapped, mapped_column
-
+from core.time import UTCDateTime, utc_now
 from database import Base, async_session_factory
+from datetime import datetime
+from pydantic import BaseModel, Field
+from sqlalchemy import ForeignKey, String, Text, func, select
+from sqlalchemy.orm import Mapped, mapped_column
+from typing import Any, Literal
 from vault import config, gitrepo
 from vault.paths import normalize_folder, normalize_path
 from vault.service import VaultConflict, VaultError, VaultNotFound, dumps, get_service
 
 
 def now() -> datetime:
-    return datetime.now(UTC).replace(tzinfo=None)
+    return utc_now()
 
 
 class ApiToken(Base):
@@ -32,8 +31,8 @@ class ApiToken(Base):
     digest: Mapped[str] = mapped_column(String(64), unique=True)
     scope: Mapped[str] = mapped_column(String(16))
     prefixes: Mapped[str] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
-    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     def folders(self) -> list[str]:
         return json.loads(self.prefixes)
@@ -50,7 +49,7 @@ class PendingWrite(Base):
     payload: Mapped[str] = mapped_column(Text)
     reason: Mapped[str] = mapped_column(String(40))
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=now)
     reviewer: Mapped[str | None] = mapped_column(String(60))
 
 

@@ -5,6 +5,8 @@ import { showToast, escapeHtml } from '../utils.js';
 import { t } from '../i18n.js';
 import { renderGoogleButton } from '../google-auth.js';
 
+let disposeGoogleButton;
+
 export function render() {
     return `
         <div class="v1-auth">
@@ -93,9 +95,9 @@ export function mount() {
             errorDiv.classList.add('hidden');
 
             try {
-                const response = await authApi.login(username, password);
-                login(response.access_token, response.user);
-                showToast(`${t('welcome_back')} ${response.user.username}`, 'success');
+                await authApi.login(username, password);
+                const user = await login();
+                showToast(`${t('welcome_back')} ${user.username}`, 'success');
                 await router.navigate('/');
             } catch (error) {
                 errorDiv.textContent = error.message || t('login_failed');
@@ -106,9 +108,9 @@ export function mount() {
         });
     }
 
-    renderGoogleButton('google-signin-button', {
-        onSuccess: async (result) => {
-            showToast(`${t('welcome_back')} ${result.user.username}`, 'success');
+    disposeGoogleButton = renderGoogleButton('google-signin-button', {
+        onSuccess: async (user) => {
+            showToast(`${t('welcome_back')} ${user.username}`, 'success');
             await router.navigate('/');
         },
         onError: (error) => {
@@ -118,4 +120,7 @@ export function mount() {
     });
 }
 
-export function unmount() {}
+export function unmount() {
+    disposeGoogleButton?.();
+    disposeGoogleButton = undefined;
+}

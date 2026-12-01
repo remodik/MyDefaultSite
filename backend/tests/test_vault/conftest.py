@@ -16,14 +16,9 @@ def anyio_backend() -> str:
 
 
 @pytest.fixture(scope="session", autouse=True)
-async def _database(anyio_backend):
-    """Таблицы создаются один раз. Сессионная async-фикстура заодно держит
-    один event loop на весь прогон — пул соединений SQLAlchemy привязан к нему."""
-    import vault.models  # noqa: F401
-    from database import Base, engine
+async def _dispose_database(anyio_backend):
+    from database import engine
 
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
     yield
     await engine.dispose()
 

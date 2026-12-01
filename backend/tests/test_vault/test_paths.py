@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import pytest
-
-from vault.paths import VaultPathError, in_prefix, normalize_folder, normalize_path, safe_join
+from vault.paths import (
+    VaultPathError,
+    in_prefix,
+    normalize_folder,
+    normalize_path,
+    safe_join,
+)
 
 
 @pytest.mark.parametrize(

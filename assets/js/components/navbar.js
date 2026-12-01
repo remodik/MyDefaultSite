@@ -1,4 +1,5 @@
 import { isAuthenticated, isAdmin, getUser, logout } from '../auth.js';
+import { escapeHtml, showToast } from '../utils.js';
 import { router } from '../router.js';
 import { t, tf, getLang, setLang, applyDom, LANGS } from '../i18n.js';
 
@@ -93,12 +94,12 @@ function renderSidebar() {
     const userInitial = (user?.username || 'G').charAt(0).toUpperCase();
     const userBlock = auth ? `
         <div class="v1-sidebar-user">
-            <div class="v1-sidebar-user-avatar">${userInitial}</div>
+            <div class="v1-sidebar-user-avatar">${escapeHtml(userInitial)}</div>
             <div class="v1-sidebar-user-info">
                 <span class="v1-sidebar-user-name">${escapeHtml(user?.username || 'User')}</span>
                 <span class="v1-sidebar-user-role">${admin ? 'ADMIN' : 'USER'}</span>
             </div>
-            <button class="v1-sidebar-user-btn" id="sidebar-logout-btn" title="${t('sidebar_logout')}">
+            <button class="v1-sidebar-user-btn" id="sidebar-logout-btn" title="${escapeHtml(t('sidebar_logout'))}">
                 <i class="fas fa-sign-out-alt"></i>
             </button>
         </div>
@@ -106,19 +107,19 @@ function renderSidebar() {
         <div class="v1-sidebar-user">
             <div class="v1-sidebar-user-avatar">G</div>
             <div class="v1-sidebar-user-info">
-                <span class="v1-sidebar-user-name">${t('sidebar_user')}</span>
+                <span class="v1-sidebar-user-name">${escapeHtml(t('sidebar_user'))}</span>
                 <span class="v1-sidebar-user-role">GUEST</span>
             </div>
-            <a href="/login" class="v1-sidebar-user-btn" title="${t('sidebar_login')}">
+            <a href="/login" class="v1-sidebar-user-btn" title="${escapeHtml(t('sidebar_login'))}">
                 <i class="fas fa-sign-in-alt"></i>
             </a>
         </div>
     `;
 
     el.innerHTML = `
-        <div class="v1-explorer-h">${t('explorer')}</div>
+        <div class="v1-explorer-h">${escapeHtml(t('explorer'))}</div>
         <div class="v1-folder">
-            <span style="color: #7dd3fc">▾</span> ${t('sidebar_root')}
+            <span style="color: #7dd3fc">▾</span> ${escapeHtml(t('sidebar_root'))}
         </div>
         ${items}
         <div class="v1-sidebar-spacer"></div>
@@ -127,10 +128,14 @@ function renderSidebar() {
 
     const logoutBtn = document.getElementById('sidebar-logout-btn');
     if (logoutBtn) {
-        logoutBtn.addEventListener('click', (e) => {
+        logoutBtn.addEventListener('click', async (e) => {
             e.preventDefault();
-            logout();
-            router.navigate('/');
+            try {
+                await logout();
+                await router.navigate('/');
+            } catch (error) {
+                showToast(error.message, 'error');
+            }
         });
     }
 
@@ -193,7 +198,7 @@ function renderBreadcrumb() {
     if (!el) return;
     const f = FILES.find(x => x.id === activeId);
     el.innerHTML = `
-        <span style="color: var(--v1-fg-dim)">${t('sidebar_root')}</span>
+        <span style="color: var(--v1-fg-dim)">${escapeHtml(t('sidebar_root'))}</span>
         <span style="color: var(--v1-fg-dim)"> ›</span>
         <span style="color: #7dd3fc">${escapeHtml(t(f?.file_key || 'file_home'))}</span>
     `;
@@ -319,11 +324,6 @@ window.addEventListener('backend-status', (e) => {
     renderBackendStatus();
 });
 
-function escapeHtml(s) {
-    const d = document.createElement('div');
-    d.textContent = s || '';
-    return d.innerHTML;
-}
 
 export function renderNavbar() {
     renderSidebar();

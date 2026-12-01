@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from vault import config, gitrepo, index
 from vault.paths import VaultPathError
 from vault.service import VaultConflict, VaultNotFound, VaultTooLarge
@@ -281,6 +280,12 @@ def test_reindex_script_rebuilds_from_files(tmp_path):
         "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path}/index.db",
         "VAULT_DIR": str(vault),
     }
+
+    migrate = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=BACKEND_DIR.parent, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert migrate.returncode == 0, migrate.stderr
 
     for flag in ([], ["--full"]):
         proc = subprocess.run(

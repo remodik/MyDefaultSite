@@ -7,8 +7,6 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
-  /* Same tokens as the admin panel — the portal is the client-facing half of
-     the same product and must read as one system. */
   :root {
     --bg:#1a1b1e; --panel:#232428; --panel2:#2b2d31;
     --line:#2f3136; --line2:#26272b; --border:#3a3c42;
@@ -62,11 +60,8 @@
     font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.05em; }
   td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line2); font-size:12.5px; }
 
-  /* !important: must beat #shell{display:block} and .modal-bg{display:flex} (later rule). */
   .hidden { display:none !important; }
 
-  /* layout: a cabinet holds a handful of projects — a centred column beats a
-     sidebar the client would never navigate. */
   #shell { display:block; min-height:100vh; }
   header { border-bottom:1px solid var(--line); background:var(--panel); }
   .head-in { max-width:900px; margin:0 auto; padding:14px 24px; display:flex; align-items:center; gap:12px; }
@@ -97,7 +92,6 @@
 </head>
 <body>
 
-<!-- login: the license key is the only credential -->
 <div id="login" class="modal-bg">
   <div class="modal" style="max-width:420px">
     <div style="display:flex; align-items:center; gap:10px; margin-bottom:6px;">
@@ -112,7 +106,6 @@
   </div>
 </div>
 
-<!-- app -->
 <div id="shell" class="hidden">
   <header>
     <div class="head-in">
@@ -134,10 +127,9 @@
 (() => {
   "use strict";
 
-  const TOKEN_KEY = "lic_portal_token";
+  try { localStorage.removeItem("lic_portal_token"); } catch {}
   const API = "/api/v1/licensing/portal";
 
-  let token = localStorage.getItem(TOKEN_KEY) || "";
   let me = null;
 
   const $ = (id) => document.getElementById(id);
@@ -173,18 +165,17 @@
     paid:    { label: "Оплачено",         cls: "paid" },
   };
 
-  // --- transport ---------------------------------------------------------- //
   async function api(path, options = {}) {
     const response = await fetch(API + path, {
       ...options,
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + token,
         ...(options.headers || {}),
       },
     });
-    if (response.status === 401) {  // expired or revoked session
-      logout();
+    if (response.status === 401) {
+      showLogin();
       throw new Error("Сессия истекла — войдите заново");
     }
     if (!response.ok) {
@@ -195,7 +186,6 @@
     return response.status === 204 ? null : response.json();
   }
 
-  // --- auth --------------------------------------------------------------- //
   async function login() {
     const key = $("l-key").value.trim();
     if (!key) return;
@@ -204,13 +194,12 @@
     try {
       const response = await fetch(API + "/login", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ license_key: key }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Не удалось войти");
-      token = data.token;
-      localStorage.setItem(TOKEN_KEY, token);
       $("login").classList.add("hidden");
       $("shell").classList.remove("hidden");
       await load();
@@ -221,16 +210,20 @@
     }
   }
 
-  function logout() {
-    token = "";
+  function showLogin() {
     me = null;
-    localStorage.removeItem(TOKEN_KEY);
     $("shell").classList.add("hidden");
     $("login").classList.remove("hidden");
     $("l-key").value = "";
   }
 
-  // --- rendering ---------------------------------------------------------- //
+  async function logout() {
+    try {
+      await api("/logout", { method: "POST" });
+      showLogin();
+    } catch (error) { toast(error.message, true); }
+  }
+
   function paymentBlock(lic) {
     if (lic.payment_status === "none" || lic.price_amount === null) return "";
 
@@ -263,7 +256,6 @@
       </div>`;
     }
 
-    // unpaid
     return `<div class="pay-box">
       <div class="flex-between">
         <div><div class="muted small">К оплате</div>
@@ -297,6 +289,7 @@
       <div class="meta">
         <div><span>Ключ:</span> <span class="mono">…${esc(lic.key_last4)}</span></div>
         <div><span>План:</span> ${esc(lic.plan)}</div>
+        <div><span>Режим:</span> ${lic.mode === "local" ? "Локальная загрузка" : lic.mode === "remote" ? "Удалённое исполнение" : "Не настроен"}</div>
         <div><span>Действует до:</span> ${lic.expires_at ? fmtDate(lic.expires_at) : "бессрочно"}</div>
         <div><span>Модулей:</span> ${lic.module_count}</div>
       </div>
@@ -325,7 +318,6 @@
     }
   }
 
-  // --- actions ------------------------------------------------------------ //
   async function claim(licenseId) {
     if (!confirm("Подтвердить, что вы оплатили? Владелец получит уведомление и проверит поступление.")) return;
     try {
@@ -363,7 +355,6 @@
           <h3 style="margin:0" class="mono">${esc(file.relative_path)}</h3>
           <button class="ghost sm" data-close="1">Закрыть</button></div>
         <pre class="src" id="src-box"></pre>`);
-      // textContent, not innerHTML: this is source code, never markup.
       $("src-box").textContent = file.content;
     } catch (err) {
       toast(err.message, true);
@@ -372,10 +363,8 @@
 
   async function downloadZip(licenseId) {
     try {
-      // A plain <a href> can't carry the Authorization header, so fetch the
-      // bytes and hand the browser a blob instead.
       const response = await fetch(`${API}/licenses/${licenseId}/download`, {
-        headers: { Authorization: "Bearer " + token },
+        credentials: "include",
       });
       if (!response.ok) {
         let detail = "Ошибка " + response.status;
@@ -398,13 +387,11 @@
     }
   }
 
-  // --- modal -------------------------------------------------------------- //
   function openModal(html) {
     $("modal-root").innerHTML = `<div class="modal-bg"><div class="modal">${html}</div></div>`;
   }
   function closeModal() { $("modal-root").innerHTML = ""; }
 
-  // --- wiring ------------------------------------------------------------- //
   $("l-btn").addEventListener("click", login);
   $("l-key").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
   $("logout").addEventListener("click", logout);
@@ -421,12 +408,12 @@
     } else if (target.dataset.close) closeModal();
   });
 
-  // Resume an existing session if the stored token is still good.
-  if (token) {
+  api("/me").then((session) => {
+    me = session;
     $("login").classList.add("hidden");
     $("shell").classList.remove("hidden");
-    load();
-  }
+    render();
+  }).catch(() => {});
 })();
 </script>
 </body>

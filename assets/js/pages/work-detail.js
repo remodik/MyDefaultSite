@@ -1,8 +1,10 @@
-import { API_URL } from '../api.js';
+import { apiFetch, readApiResponse, resolveApiUrl } from '../api.js';
 import { router } from '../router.js';
 import { showToast, escapeHtml } from '../utils.js';
 
-let currentSlug = null;
+let workRequestId = 0;
+const draftDocumentPrefix = `<!doctype html>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' https:; img-src https: data:; font-src https: data:; base-uri 'none'; form-action 'none'">`;
 
 export function render() {
     return `
@@ -29,13 +31,18 @@ export function render() {
 }
 
 async function loadWork(slug) {
+    const requestId = ++workRequestId;
     try {
-        const response = await fetch(`${API_URL}/api/works/${encodeURIComponent(slug)}`);
+        const encodedSlug = encodeURIComponent(slug);
+        const endpoint = `/api/works/${encodedSlug}`;
+        const response = await apiFetch(endpoint);
         if (!response.ok) {
             if (response.status === 404) throw new Error('Работа не найдена');
             throw new Error('Ошибка загрузки');
         }
-        const work = await response.json();
+        const work = await readApiResponse(response);
+        if (requestId !== workRequestId) return;
+        if (!work) throw new Error('Ошибка загрузки');
 
         const metaEl = document.getElementById('work-meta');
         if (metaEl) {
@@ -45,26 +52,33 @@ async function loadWork(slug) {
             `;
         }
 
-        const rawUrl = `${API_URL}/api/works/${encodeURIComponent(slug)}/raw`;
+        const rawEndpoint = `${endpoint}/raw`;
+        const frame = document.createElement('iframe');
+        frame.title = work.title;
+        frame.style.cssText = 'width:100%; height:100%; border:0; background:#fff;';
+        frame.setAttribute('sandbox', '');
+        if (work.is_published) {
+            frame.src = resolveApiUrl(rawEndpoint);
+        } else {
+            const raw = await apiFetch(rawEndpoint);
+            if (raw.status === 404) throw new Error('Работа не найдена');
+            if (!raw.ok) throw new Error('Ошибка загрузки HTML');
+            const html = await raw.text();
+            if (requestId !== workRequestId) return;
+            frame.srcdoc = draftDocumentPrefix + html;
+        }
 
         const openTabLink = document.getElementById('work-open-tab');
         if (openTabLink) {
-            openTabLink.href = rawUrl;
+            openTabLink.href = work.is_published
+                ? frame.src
+                : new URL(`/works/${encodedSlug}`, window.location.origin).href;
             openTabLink.style.display = '';
         }
 
-        const frameContainer = document.getElementById('work-frame-container');
-        if (frameContainer) {
-            frameContainer.innerHTML = `
-                <iframe
-                    src="${rawUrl}"
-                    title="${escapeHtml(work.title)}"
-                    style="width:100%; height:100%; border:0; background:#fff;"
-                    sandbox="allow-scripts allow-same-origin allow-popups allow-forms"
-                ></iframe>
-            `;
-        }
+        document.getElementById('work-frame-container')?.replaceChildren(frame);
     } catch (error) {
+        if (requestId !== workRequestId) return;
         showToast(error.message, 'error');
         const container = document.getElementById('work-frame-container');
         if (container) {
@@ -81,7 +95,7 @@ async function loadWork(slug) {
 }
 
 export async function mount(params) {
-    currentSlug = params?.slug || null;
+    const currentSlug = params?.slug;
 
     document.getElementById('work-back-btn')?.addEventListener('click', () => router.navigate('/works'));
 
@@ -95,5 +109,5 @@ export async function mount(params) {
 }
 
 export function unmount() {
-    currentSlug = null;
+    ++workRequestId;
 }

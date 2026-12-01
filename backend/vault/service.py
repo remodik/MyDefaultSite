@@ -13,10 +13,8 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any
-
 from sqlalchemy import func, or_, select
-
+from typing import Any
 from vault import config, gitrepo, index
 from vault.events import EventBus
 from vault.markdown import ParsedNote, parse
@@ -82,7 +80,6 @@ def _like_prefix(value: str) -> str:
 
 def _write_atomic(abs_path: Path, data: bytes) -> None:
     abs_path.parent.mkdir(parents=True, exist_ok=True)
-    # Скрытое имя: слежение и сканер пропускают файлы с точкой в начале.
     tmp = abs_path.with_name(f".{abs_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp.write_bytes(data)
@@ -110,8 +107,6 @@ class VaultService:
             session_factory = async_session_factory
         self._sessions = session_factory
         self.events = EventBus()
-        # Один писатель за раз: файл, коммит и индекс меняются согласованно,
-        # а SQLite не упирается в «database is locked».
         self._lock = asyncio.Lock()
         self._names: index.NameIndex | None = None
         self._started = False
@@ -123,15 +118,11 @@ class VaultService:
     # ── жизненный цикл ───────────────────────────────────────────────────────
 
     async def start(self) -> None:
-        """Каталог, git-репозиторий и FTS-таблица. Быстро и идемпотентно —
+        """Каталог и git-репозиторий. Быстро и идемпотентно —
         вызывается при каждом старте процесса."""
         if self._started:
             return
         await asyncio.to_thread(gitrepo.ensure_repo, self._root)
-        async with self._sessions() as session:
-            conn = await session.connection()
-            await index.ensure_fts(conn)
-            await session.commit()
         self._started = True
 
     def _invalidate(self) -> None:
@@ -429,7 +420,6 @@ class VaultService:
         nodes = {node_id: node for node_id, node in nodes.items() if keep(node)}
         edges = {(s, t) for s, t in edges if s in nodes and t in nodes}
         linked = {node_id for edge in edges for node_id in edge}
-        # «Висячая» цель без видимого источника — всегда шум, а не сирота.
         nodes = {
             node_id: node
             for node_id, node in nodes.items()
@@ -475,7 +465,6 @@ class VaultService:
             await index.upsert_attachment(session, path, mtime=stat.st_mtime, size=stat.st_size)
             return None
         if stat.st_size > config.max_note_bytes():
-            # Слишком большой файл остаётся на диске, но в индекс не попадает.
             await index.delete_note(session, path)
             return None
         data = await asyncio.to_thread(abs_path.read_bytes)
@@ -630,7 +619,7 @@ class VaultService:
                 if abs_path.stat().st_size <= config.max_note_bytes():
                     data = await asyncio.to_thread(abs_path.read_bytes)
                     if known == index.content_hash(data):
-                        return None  # наша же запись: индекс уже актуален
+                        return None
                 digest = await self._index_path(session, path)
                 await session.commit()
             self._invalidate()

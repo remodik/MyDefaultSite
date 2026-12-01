@@ -2,49 +2,57 @@ from __future__ import annotations
 
 import logging
 import os
-import ssl
+from collections.abc import AsyncIterator
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
-from typing import AsyncIterator
+from urllib.parse import parse_qs, urlsplit
 
 from dotenv import load_dotenv
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from core.time import UTCDateTime, utc_now
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 
-import re
+def database_connection(raw_url: str):
+    """Let asyncpg parse libpq query options and PostgreSQL session settings."""
+    parsed = urlsplit(raw_url)
+    if parsed.scheme not in {"postgres", "postgresql", "postgresql+asyncpg"}:
+        return raw_url, {}
 
-_raw_url = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{BASE_DIR / 'projects.db'}")
-DATABASE_URL = re.sub(r'\?.*$', '', _raw_url)
+    dsn = parsed._replace(scheme="postgresql").geturl()
+    connect_args = {"dsn": dsn}
+    sslmode = parse_qs(parsed.query).get("sslmode")
+    if sslmode:
+        connect_args["ssl"] = sslmode[-1]
+    return "postgresql+asyncpg://", connect_args
 
-if DATABASE_URL.startswith("postgres://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1)
-elif DATABASE_URL.startswith("postgresql://") and "asyncpg" not in DATABASE_URL:
-    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-ssl_context = ssl.create_default_context()
-ssl_context.check_hostname = False
-ssl_context.verify_mode = ssl.CERT_NONE
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite+aiosqlite:///{BASE_DIR / 'projects.db'}")
+engine_url, connect_args = database_connection(DATABASE_URL)
 
 log = logging.getLogger(__name__)
 
 engine = create_async_engine(
-    DATABASE_URL,
+    engine_url,
     echo=False,
     future=True,
-    # Проверка живости перед выдачей из пула: провайдер закрывает
-    # простаивающие соединения, а пул об этом не узнаёт.
     pool_pre_ping=True,
-    # pre_ping ловит мёртвое соединение в момент выдачи, но не мешает пулу
-    # копить те, что вот-вот закроются на той стороне. Порог держим заметно
-    # ниже провайдерского idle-таймаута.
     pool_recycle=300,
-    connect_args={"ssl": "require"} if "postgresql" in DATABASE_URL else {}
+    connect_args=connect_args,
 )
 async_session_factory = async_sessionmaker(
     engine,
@@ -66,7 +74,7 @@ class User(Base):
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     google_id: Mapped[str | None] = mapped_column(String(255), unique=True, nullable=True, index=True)
     role: Mapped[str] = mapped_column(String(20), default="user")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class Project(Base):
@@ -76,7 +84,7 @@ class Project(Base):
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text, default="")
     created_by: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class File(Base):
@@ -91,8 +99,8 @@ class File(Base):
     content: Mapped[str] = mapped_column(Text, default="")
     file_type: Mapped[str] = mapped_column(String(50), default="")
     is_binary: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class PasswordReset(Base):
@@ -101,8 +109,8 @@ class PasswordReset(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     code: Mapped[str] = mapped_column(String(128), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     used: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
@@ -113,8 +121,8 @@ class AdminResetRequest(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     username: Mapped[str] = mapped_column(String(50), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")
-    requested_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class ChatMessage(Base):
@@ -127,7 +135,7 @@ class ChatMessage(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     username: Mapped[str] = mapped_column(String(50), nullable=False)
     message: Mapped[str] = mapped_column(Text, nullable=False)
-    timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    timestamp: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class UserProfile(Base):
@@ -139,8 +147,8 @@ class UserProfile(Base):
     avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     accent_color: Mapped[str | None] = mapped_column(String(32), nullable=True)
     privacy_dm: Mapped[str] = mapped_column(String(20), default="all")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class Conversation(Base):
@@ -154,7 +162,7 @@ class Conversation(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     user_a: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     user_b: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class DirectMessage(Base):
@@ -169,7 +177,7 @@ class DirectMessage(Base):
     )
     sender_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class ConversationRead(Base):
@@ -186,7 +194,7 @@ class ConversationRead(Base):
         String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
     )
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    last_read_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    last_read_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class Service(Base):
@@ -199,8 +207,8 @@ class Service(Base):
     estimated_time: Mapped[str] = mapped_column(String(100), nullable=False)
     payment_methods: Mapped[str] = mapped_column(Text, nullable=False)
     frameworks: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class Course(Base):
@@ -216,8 +224,8 @@ class Course(Base):
     price: Mapped[int] = mapped_column(default=0)
     cover_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     is_published: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class CoursePart(Base):
@@ -237,8 +245,8 @@ class CoursePart(Base):
     price: Mapped[int] = mapped_column(default=0)
     order: Mapped[int] = mapped_column(default=0)
     is_preview: Mapped[bool] = mapped_column(Boolean, default=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class Purchase(Base):
@@ -272,7 +280,7 @@ class Purchase(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     sbp_comment: Mapped[str | None] = mapped_column(String(64), nullable=True)
     yookassa_payment_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
 
 
 class Work(Base):
@@ -293,8 +301,8 @@ class Work(Base):
     html_content: Mapped[str] = mapped_column(Text, default="")
     is_published: Mapped[bool] = mapped_column(Boolean, default=True)
     sort_order: Mapped[int] = mapped_column(default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, onupdate=utc_now)
 
 
 class Donation(Base):
@@ -314,110 +322,8 @@ class Donation(Base):
     message: Mapped[str | None] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     yookassa_payment_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-
-
-async def _add_missing_columns(conn, table: str, columns: dict[str, str]) -> None:
-    """Идемпотентно добавить недостающие колонки в существующую таблицу.
-
-    Имена таблиц/колонок и DDL здесь — константы из кода, не пользовательский
-    ввод, поэтому подстановка в SQL безопасна.
-    """
-    if "postgresql" in DATABASE_URL:
-        for name, ddl in columns.items():
-            await conn.exec_driver_sql(
-                f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {ddl}"
-            )
-        return
-
-    # SQLite не знает ADD COLUMN IF NOT EXISTS — сверяемся с фактической схемой.
-    result = await conn.exec_driver_sql(f"PRAGMA table_info({table})")
-    existing = {row[1] for row in result}
-    if not existing:  # таблицы нет — её только что создал create_all()
-        return
-    for name, ddl in columns.items():
-        if name not in existing:
-            await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-
-
-async def init_models() -> None:
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-
-        # create_all() создаёт недостающие таблицы, но не добавляет новые
-        # колонки в уже существующие. Для Postgres докатываем схему вручную
-        # идемпотентными ALTER-ами, чтобы вход через Google работал без
-        # отдельного запуска Alembic. На свежей БД (колонки уже созданы
-        # create_all) и при повторном старте это no-op.
-        if "postgresql" in DATABASE_URL:
-            try:
-                await conn.exec_driver_sql(
-                    "ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(255)"
-                )
-                await conn.exec_driver_sql(
-                    "ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL"
-                )
-                await conn.exec_driver_sql(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_id ON users (google_id)"
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(f"WARNING: google_id schema upgrade skipped: {exc}")
-
-        # Биллинг-колонки lic_licenses (цена и статус оплаты для личного
-        # кабинета) добавлены позже самой таблицы, а create_all() уже
-        # существующие таблицы не трогает — докатываем их тем же способом.
-        try:
-            await _add_missing_columns(
-                conn,
-                "lic_licenses",
-                {
-                    "price_amount": "INTEGER",
-                    "price_currency": "VARCHAR(3) NOT NULL DEFAULT 'RUB'",
-                    "payment_status": "VARCHAR(16) NOT NULL DEFAULT 'none'",
-                    "payment_instructions": "TEXT",
-                    "payment_claimed_at": "TIMESTAMP",
-                    "paid_at": "TIMESTAMP",
-                },
-            )
-            # create_all() пропускает существующую таблицу целиком, вместе с
-            # её индексами, поэтому индекс тоже создаём вручную.
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_lic_licenses_payment_status "
-                "ON lic_licenses (payment_status)"
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"WARNING: lic_licenses billing schema upgrade skipped: {exc}")
-
-        # Индексы для чата/диалогов добавлены к моделям позже самих таблиц —
-        # create_all() их не подтянет на уже существующей БД. "IF NOT EXISTS"
-        # работает одинаково в SQLite и Postgres, так что это можно делать
-        # без ветвления по драйверу.
-        try:
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_chat_messages_timestamp ON chat_messages (timestamp)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_chat_messages_user_id ON chat_messages (user_id)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_conversations_user_a ON conversations (user_a)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_conversations_user_b ON conversations (user_b)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_direct_messages_conversation_created "
-                "ON direct_messages (conversation_id, created_at)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_direct_messages_sender_id ON direct_messages (sender_id)"
-            )
-            await conn.exec_driver_sql(
-                "CREATE INDEX IF NOT EXISTS ix_conversation_reads_user ON conversation_reads (user_id)"
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"WARNING: chat/conversation index upgrade skipped: {exc}")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

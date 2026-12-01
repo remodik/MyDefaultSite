@@ -8,9 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from core.time import as_utc, utc_now
 from licensing import crypto
 from licensing.models import (
     LicAccessLog,
@@ -19,6 +17,9 @@ from licensing.models import (
     LicProject,
     LicProjectFile,
 )
+from licensing.virtual_package import natural_module_name
+from sqlalchemy import SQLColumnExpression, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def get_project_by_slug(session: AsyncSession, slug: str) -> LicProject | None:
@@ -41,9 +42,10 @@ def validity_reason(
 ) -> str | None:
     """Return a denial reason string, or ``None`` if the license may be served.
 
-    ``unlocked`` is the terminal "delivered" state: the client owns the code
-    permanently, so we serve it without expiry or fingerprint enforcement.
+    ``unlocked`` skips expiry; an existing hardware binding still applies.
     """
+    if license_row.hardware_fingerprint and license_row.hardware_fingerprint != fingerprint:
+        return "fingerprint_mismatch"
     if license_row.status == "unlocked":
         return None
     if license_row.status == "revoked":
@@ -52,14 +54,8 @@ def validity_reason(
         return "suspended"
     if license_row.status != "active":
         return "inactive"
-    if license_row.expires_at is not None and license_row.expires_at <= now:
+    if license_row.expires_at is not None and as_utc(license_row.expires_at) <= as_utc(now):
         return "expired"
-    if (
-        license_row.hardware_fingerprint
-        and fingerprint
-        and license_row.hardware_fingerprint != fingerprint
-    ):
-        return "fingerprint_mismatch"
     return None
 
 
@@ -72,14 +68,22 @@ async def get_all_project_files(session: AsyncSession, project_id: int) -> list[
     return list(result.scalars().all())
 
 
-async def _disabled_override_ids(session: AsyncSession, license_id: int) -> set[int]:
-    result = await session.execute(
-        select(LicModuleOverride.project_file_id).where(
+def effective_file_filters(license_id: int | SQLColumnExpression[int], project_id: int | SQLColumnExpression[int]):
+    disabled = (
+        select(LicModuleOverride.id)
+        .where(
             LicModuleOverride.license_id == license_id,
+            LicModuleOverride.project_file_id == LicProjectFile.id,
             LicModuleOverride.is_enabled.is_(False),
         )
+        .correlate_except(LicModuleOverride)
+        .exists()
     )
-    return {row[0] for row in result.all()}
+    return (
+        LicProjectFile.project_id == project_id,
+        LicProjectFile.is_enabled.is_(True),
+        ~disabled,
+    )
 
 
 async def get_effective_files(
@@ -90,9 +94,12 @@ async def get_effective_files(
     Final set = (file enabled globally) AND (not disabled by a per-license
     override).
     """
-    all_files = await get_all_project_files(session, license_row.project_id)
-    disabled = await _disabled_override_ids(session, license_row.id)
-    return [f for f in all_files if f.is_enabled and f.id not in disabled]
+    query = (
+        select(LicProjectFile)
+        .where(*effective_file_filters(license_row.id, license_row.project_id))
+        .order_by(LicProjectFile.relative_path)
+    )
+    return list((await session.scalars(query)).all())
 
 
 def decrypt_sources(files: list[LicProjectFile]) -> dict[str, str]:
@@ -109,14 +116,10 @@ def module_path_map(files: list[LicProjectFile]) -> dict[str, str]:
     """
     out: dict[str, str] = {}
     for f in files:
-        path = f.relative_path.replace("\\", "/").strip("/")
-        if not path.endswith(".py"):
+        try:
+            dotted, _ = natural_module_name(f.relative_path)
+        except ValueError:
             continue
-        if path.endswith("__init__.py"):
-            dotted = path[: -len("/__init__.py")].replace("/", ".")
-        else:
-            dotted = path[: -len(".py")].replace("/", ".")
-        dotted = dotted.strip(".")
         if dotted:
             out[dotted] = f.relative_path
     return out
@@ -143,7 +146,7 @@ async def log_access(
             attempted_key_last4=attempted_key_last4,
             mode=mode,
             entrypoint=entrypoint,
-            requested_at=datetime.now(),
+            requested_at=utc_now(),
             ip_address=ip_address,
             user_agent=(user_agent or "")[:256] or None,
             hardware_fingerprint=hardware_fingerprint,

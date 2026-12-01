@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-
 import pytest
-
 from vault import runtime
 from vault.service import VaultNotFound
 

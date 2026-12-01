@@ -6,10 +6,8 @@ Run:  DISCORD_TOKEN=... LICENSE_KEY=... python example_bot.py
 
 from __future__ import annotations
 
-import os
-
 import discord  # py-cord
-
+import os
 from licensed_loader import LicenseError, LicensedProject, ServerUnavailable
 
 SERVER_URL = os.getenv("LICENSE_SERVER", "https://example.ru")

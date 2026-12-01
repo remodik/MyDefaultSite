@@ -17,7 +17,7 @@ export function graphDialogMarkup() {
                 <span class="vault-graph-count" data-graph-count role="status"></span>
                 <div class="vault-zoom" aria-label="Масштаб графа">
                     <button class="vault-icon-btn" type="button" data-zoom="out" aria-label="Уменьшить">−</button>
-                    <button class="vault-icon-btn" type="button" data-zoom="reset" aria-label="Сбросить масштаб">1:1</button>
+                    <button class="vault-icon-btn" type="button" data-zoom="reset" title="Сбросить масштаб">100%</button>
                     <button class="vault-icon-btn" type="button" data-zoom="in" aria-label="Увеличить">+</button>
                 </div>
             </div>
@@ -34,6 +34,8 @@ export function openGraphDialog(dialog, options) {
     const canvas = dialog.querySelector('.vault-graph-canvas');
     const inspector = dialog.querySelector('.vault-graph-inspector');
     const controls = dialog.querySelector('.vault-zoom');
+    const zoomButtons = [...controls.querySelectorAll('button')];
+    const resetZoom = controls.querySelector('[data-zoom="reset"]');
     let dispose;
     let revision = 0;
 
@@ -54,11 +56,14 @@ export function openGraphDialog(dialog, options) {
     async function load() {
         const current = ++revision;
         dispose?.();
+        resetZoom.textContent = '100%';
+        resetZoom.setAttribute('aria-label', 'Масштаб 100%. Сбросить масштаб');
+        for (const button of zoomButtons) button.disabled = true;
         count.textContent = '';
         canvas.textContent = 'Загрузка графа…';
         inspector.textContent = 'Выберите заметку на графе';
         const staging = document.createElement('div');
-        // Selection can take place while the SVG is still loading its zoom library.
+        // Selection can take place while the SVG is still being built.
         const details = document.createElement('div');
         function inspect(node, related, select) {
             details.replaceChildren();
@@ -97,6 +102,7 @@ export function openGraphDialog(dialog, options) {
             count.textContent = `Заметки: ${graph.nodes.length} · Связи: ${graph.edges.length}`;
             canvas.replaceChildren(...staging.childNodes);
             inspector.replaceChildren(details);
+            for (const button of zoomButtons) button.disabled = false;
         } catch (err) {
             if (current === revision && dialog.open) canvas.textContent = err.message || 'Не удалось загрузить граф';
         }

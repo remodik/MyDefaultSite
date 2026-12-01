@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import asyncio
-import uuid
-from datetime import datetime
-
 import pytest
+import uuid
+from core.security import create_access_token
+from datetime import datetime
 from fastapi.testclient import TestClient
-
 from vault import gitrepo
 
 
@@ -27,7 +25,6 @@ def client(tmp_path_factory):
 
 
 def _make_user(client, role: str) -> dict[str, str]:
-    import server
     from database import User, async_session_factory
 
     username = f"{role}-{uuid.uuid4().hex[:8]}"
@@ -40,7 +37,7 @@ def _make_user(client, role: str) -> dict[str, str]:
             await session.commit()
 
     client.portal.call(create)
-    token = server.create_access_token({"sub": user_id})
+    token = create_access_token({"sub": user_id})
     return {"Authorization": f"Bearer {token}", "X-Username": username}
 
 

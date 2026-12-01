@@ -2,21 +2,20 @@
 
 import argparse
 import asyncio
+import sys
 import uuid
 from getpass import getpass
 from pathlib import Path
-import sys
 
 import bcrypt
 from sqlalchemy import select
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from server import User, async_session_factory, init_models
+from database import User, async_session_factory
 
 
 async def create_admin(username: str, password: str, email: str | None) -> None:
-    await init_models()
     async with async_session_factory() as session:
         if await session.scalar(select(User.id).where(User.username == username)):
             raise SystemExit("Пользователь с таким именем уже существует")

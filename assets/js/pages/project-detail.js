@@ -1,4 +1,5 @@
 import { projectsApi, filesApi } from "../api.js";
+import { resolveApiUrl } from "../api.js";
 import { isAdmin } from "../auth.js";
 import {
   showToast,
@@ -6,12 +7,14 @@ import {
   getFileIcon,
   getPrismLanguage,
   renderMarkdown,
+  renderMarkdownMath,
   getFileTypeFromName,
   isMarkdownType,
 } from "../utils.js";
 import { showModal, closeModal, confirmModal } from "../components/modal.js";
 import {
   renderFileTree,
+  destroyFileTree,
   createRootFolder,
   createRootFile,
   getFolderPathUnderCursor,
@@ -21,8 +24,15 @@ import {
 
 let project = null;
 let selectedFile = null;
+let projectLoadId = 0;
+let activeView = null;
+let isSaving = false;
 
-export function render(params) {
+function isCurrentProject(view, projectId) {
+  return Boolean(view && view === activeView && project && project.id === projectId);
+}
+
+export function render() {
   return `
         <div class="v1-doc">
             <div id="project-content">
@@ -72,24 +82,13 @@ function renderProject() {
             }
         </div>
 
-        <div id="dd-overlay" style="
-            display:none; position:fixed; inset:0; z-index:998;
-            background:rgba(0,122,204,.15); backdrop-filter:blur(2px);
-            border:3px dashed var(--v1-accent); pointer-events:none;
-            flex-direction:column; align-items:center; justify-content:center; gap:10px;
-        ">
-            <i class="fas fa-cloud-upload-alt" style="font-size:52px;color:var(--v1-accent);"></i>
-            <span id="dd-overlay-label" style="font-size:18px;font-weight:700;color:var(--v1-fg);">Загрузить в корень</span>
-            <span style="font-size:12px;color:var(--v1-fg-dim);">Наведите на папку чтобы загрузить в неё</span>
-        </div>
-
-        <style>
-            .dd-folder-highlight > .file-tree-item-content {
-                background: rgba(0,122,204,.25) !important;
-                outline: 2px dashed var(--v1-accent);
-                outline-offset: -2px;
-            }
-        </style>
+        ${isAdmin() ? `
+            <div id="dd-overlay" class="hidden">
+                <i class="fas fa-cloud-upload-alt" aria-hidden="true"></i>
+                <span id="dd-overlay-label">Загрузить в корень</span>
+                <span class="dd-overlay-hint">Наведите на папку чтобы загрузить в неё</span>
+            </div>
+        ` : ""}
 
         <div class="v1-project-layout">
             <aside class="v1-card v1-project-tree">
@@ -171,14 +170,9 @@ function renderFileViewer() {
             </div>
         `;
   } else if (isUnsupported) {
-    const mimeType = file.is_binary
-      ? `application/${file.file_type || "octet-stream"}`
-      : "text/plain;charset=utf-8";
-    const downloadLink = file.content
-      ? file.is_binary
-        ? `data:${mimeType};base64,${file.content}`
-        : `data:${mimeType},${encodeURIComponent(file.content)}`
-      : null;
+    const downloadLink = file.content && (file.is_binary
+      ? /^[a-z0-9+/]+={0,2}$/i.test(file.content) && `data:application/octet-stream;base64,${file.content}`
+      : `data:text/plain;charset=utf-8,${encodeURIComponent(file.content)}`);
     contentHtml = `
             <div class="v1-file-empty v1-file-empty-compact">
                 <div class="v1-center v1-narrow">
@@ -188,7 +182,7 @@ function renderFileViewer() {
                       downloadLink
                         ? `
                         <a class="v1-btn v1-btn-sm" style="margin-top:var(--v1-space-4)"
-                           href="${downloadLink}" download="${escapeHtml(file.name)}">
+                           href="${escapeHtml(downloadLink)}" download="${escapeHtml(file.name)}">
                             <i class="fas fa-download"></i>
                             Скачать файл
                         </a>
@@ -199,23 +193,25 @@ function renderFileViewer() {
             </div>
         `;
   } else if (isImage) {
-    const src = file.is_binary
-      ? `data:image/${file.file_type};base64,${file.content}`
-      : file.content;
+    const subtype = file.file_type === 'jpg' ? 'jpeg' : file.file_type;
+    const src = resolveApiUrl(file.is_binary ? `data:image/${subtype};base64,${file.content}` : file.content,
+      { allowDataImage: true });
     contentHtml = `
             <div class="v1-file-media">
-                <img src="${src}" alt="${escapeHtml(file.name)}"
+                <img src="${escapeHtml(src)}" alt="${escapeHtml(file.name)}"
                      class="v1-file-media-item">
             </div>
         `;
   } else if (isVideo) {
+    const videoTypes = { mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', avi: 'video/x-msvideo' };
+    const mime = videoTypes[file.file_type] || 'video/mp4';
     const src = file.is_binary
-      ? `data:video/${file.file_type};base64,${file.content}`
-      : file.content;
+      ? (/^[a-z0-9+/]+={0,2}$/i.test(file.content) ? `data:${mime};base64,${file.content}` : '')
+      : resolveApiUrl(file.content);
     contentHtml = `
             <div class="v1-file-media">
                 <video controls class="v1-file-media-item">
-                    <source src="${src}" type="video/${file.file_type}">
+                    <source src="${escapeHtml(src)}" type="${mime}">
                     Ваш браузер не поддерживает видео.
                 </video>
             </div>
@@ -328,7 +324,7 @@ function setupViewerListeners() {
   const deleteCurrentBtn = document.getElementById("delete-current-file-btn");
   if (deleteCurrentBtn) {
     deleteCurrentBtn.addEventListener("click", () =>
-      deleteFile(selectedFile.id),
+      deleteFile(selectedFile?.id),
     );
   }
 
@@ -336,24 +332,17 @@ function setupViewerListeners() {
     Prism.highlightAll();
   }
 
-  if (window.renderMathInElement && isMarkdownType(selectedFile?.file_type)) {
-    const mdContent = document.querySelector(".markdown-content");
-    if (mdContent) {
-      renderMathInElement(mdContent, {
-        delimiters: [
-          { left: "$$", right: "$$", display: true },
-          { left: "$", right: "$", display: false },
-        ],
-        throwOnError: false,
-      });
-    }
-  }
+  if (isMarkdownType(selectedFile?.file_type)) renderMarkdownMath(document.querySelector(".markdown-content"));
 }
 
 let dragCounter = 0;
 let ddCurrentTarget = "";
 
 function setupDragDropZone() {
+  if (!isAdmin()) {
+    teardownDragDropZone();
+    return;
+  }
   document.addEventListener("dragenter", onDragEnter);
   document.addEventListener("dragleave", onDragLeave);
   document.addEventListener("dragover", onDragOver);
@@ -392,13 +381,11 @@ function applyTarget(path) {
 }
 
 function showOverlay() {
-  const o = document.getElementById("dd-overlay");
-  if (o) o.style.display = "flex";
+  document.getElementById("dd-overlay")?.classList.remove("hidden");
 }
 
 function hideOverlay() {
-  const o = document.getElementById("dd-overlay");
-  if (o) o.style.display = "none";
+  document.getElementById("dd-overlay")?.classList.add("hidden");
   clearFolderHighlight("file-list");
 }
 
@@ -440,16 +427,16 @@ async function onDrop(e) {
   if (!hasFiles(e)) return;
   e.preventDefault();
 
+  const view = activeView;
+  const projectId = project?.id;
+  const isCurrent = () => isCurrentProject(view, projectId);
   const targetPath = getFolderUnderCursor(e);
 
   dragCounter = 0;
   ddCurrentTarget = "";
   hideOverlay();
 
-  if (!isAdmin()) {
-    showToast("Только администратор может загружать файлы", "error");
-    return;
-  }
+  if (!isAdmin() || !isCurrent()) return;
 
   const entries = Array.from(e.dataTransfer.items || [])
     .filter((i) => i.kind === "file")
@@ -460,19 +447,20 @@ async function onDrop(e) {
 
   const ops = [];
   for (const entry of entries) {
-    await collectEntries(entry, targetPath, ops);
+    if (!isCurrent()) return;
+    await collectEntries(entry, targetPath, ops, isCurrent);
   }
-  await runUploadQueue(ops);
+  if (isCurrent()) await runUploadQueue(ops);
 }
 
 // Рекурсивно разворачивает перетащенные entry в плоский список операций
 // (папки идут перед своими файлами, чтобы успеть создаться до загрузки в них).
-async function collectEntries(entry, parentPath, out) {
+async function collectEntries(entry, parentPath, out, isCurrent) {
   if (entry.isFile) {
     const file = await new Promise((resolve, reject) =>
       entry.file(resolve, reject),
     ).catch(() => null);
-    if (!file) return;
+    if (!file || !isCurrent()) return;
     out.push({
       kind: "file",
       file,
@@ -493,7 +481,8 @@ async function collectEntries(entry, parentPath, out) {
     });
     const children = await readDirEntries(entry);
     for (const child of children) {
-      await collectEntries(child, folderPath, out);
+      if (!isCurrent()) return;
+      await collectEntries(child, folderPath, out, isCurrent);
     }
   }
 }
@@ -541,7 +530,7 @@ async function handleFileUpload(e) {
 let uploadState = null;
 
 async function runUploadQueue(ops) {
-  if (!ops.length) return;
+  if (!ops.length || !activeView || !project || !isAdmin()) return;
 
   // Если предыдущая загрузка ещё идёт — прерываем её перед новой.
   if (uploadState?.active) cancelAllUploads(true);
@@ -549,7 +538,7 @@ async function runUploadQueue(ops) {
   const items = ops.map((op, idx) => ({
     ...op,
     idx,
-    status: op.kind === "folder" ? "done" : "pending",
+    status: "pending",
     error: null,
     // У каждого файла свой контроллер — для отмены по отдельности.
     controller: op.kind === "file" ? new AbortController() : null,
@@ -558,6 +547,7 @@ async function runUploadQueue(ops) {
   uploadState = {
     items,
     active: true,
+    cancelled: false,
     done: 0,
     failed: 0,
   };
@@ -568,17 +558,23 @@ async function runUploadQueue(ops) {
 
 async function processUploadQueue() {
   const state = uploadState;
+  if (!state || !project) return;
+  const projectId = project.id;
+  const view = activeView;
+  const isCurrentQueue = () => state === uploadState && isCurrentProject(view, projectId);
 
   for (const item of state.items) {
-    // Файл могли отменить, пока он ждал очереди.
+    if (!isCurrentQueue()) return;
+    if (state.cancelled) break;
     if (item.status === "cancelled") continue;
 
     if (item.kind === "folder") {
       try {
-        await filesApi.createFolder(project.id, item.name, item.parentPath);
+        await filesApi.createFolder(projectId, item.name, item.parentPath);
       } catch {
         // папка могла уже существовать — не критично
       }
+      if (item.status !== "cancelled") item.status = "done";
       continue;
     }
 
@@ -587,29 +583,34 @@ async function processUploadQueue() {
 
     try {
       await filesApi.upload(
-        project.id,
+        projectId,
         item.file,
         item.parentPath,
         item.controller.signal,
       );
-      item.status = "done";
-      state.done++;
+      if (item.controller.signal.aborted) {
+        item.status = "cancelled";
+      } else {
+        item.status = "done";
+        state.done++;
+      }
     } catch (err) {
-      if (item.controller.signal.aborted || err.name === "AbortError") {
+      if (item.controller.signal.aborted || err?.name === "AbortError") {
         item.status = "cancelled";
       } else {
         item.status = "error";
-        item.error = err.message || "Ошибка";
+        item.error = err?.message || "Ошибка";
         state.failed++;
       }
     }
+    if (!isCurrentQueue()) return;
     renderUploadQueue();
   }
 
+  if (!isCurrentQueue()) return;
   state.active = false;
   renderUploadQueue();
-
-  if (project) await loadProject(project.id);
+  await loadProject(projectId);
 }
 
 // Отмена одного файла: ждущий — просто помечаем, активный — прерываем запрос.
@@ -625,14 +626,16 @@ function cancelUploadItem(idx) {
 }
 
 function cancelAllUploads(silent = false) {
-  if (!uploadState) return;
+  if (!uploadState?.active) return;
+  uploadState.cancelled = true;
   for (const item of uploadState.items) {
-    if (item.kind !== "file") continue;
     if (item.status === "pending") item.status = "cancelled";
-    else if (item.status === "uploading") item.controller.abort();
+    else if (item.status === "uploading") item.controller?.abort();
   }
-  if (!silent) showToast("Загрузка прервана", "warning");
-  renderUploadQueue();
+  if (!silent) {
+    showToast("Загрузка прервана", "warning");
+    renderUploadQueue();
+  }
 }
 
 function renderUploadQueue() {
@@ -752,9 +755,11 @@ function renderUploadQueue() {
 }
 
 function showFileModal(file = null) {
+  const view = activeView;
+  if (!view || isSaving) return;
   const isEdit = !!file;
 
-  showModal({
+  view.modalId = showModal({
     title: isEdit ? "Редактировать файл" : "Новый файл",
     content: `
             <form id="file-form" class="v1-form">
@@ -773,8 +778,8 @@ function showFileModal(file = null) {
             </form>
         `,
     footer: `
-            <button class="v1-btn" data-close>Отмена</button>
-            <button class="v1-btn v1-btn-primary" id="save-file-btn">
+            <button class="v1-btn" type="button" data-close>Отмена</button>
+            <button class="v1-btn v1-btn-primary" type="submit" id="save-file-btn">
                 <i class="fas fa-save"></i>
                 ${isEdit ? "Сохранить" : "Создать"}
             </button>
@@ -782,93 +787,98 @@ function showFileModal(file = null) {
     size: "full",
   });
 
-  setTimeout(() => {
-    const closeBtn = document.querySelector("[data-close]");
-    const saveBtn = document.getElementById("save-file-btn");
-    const textarea = document.getElementById("file-content");
+  const overlay = document.getElementById(`modal-${view.modalId}`);
+  const form = overlay?.querySelector("#file-form");
+  const saveBtn = overlay?.querySelector("#save-file-btn");
+  overlay?.querySelector("[data-close]")?.addEventListener("click", closeModal);
+  if (!form || !saveBtn) return;
+  saveBtn.setAttribute("form", form.id);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveFile(view, form, saveBtn, file?.id ?? null);
+  });
 
-    if (closeBtn) closeBtn.addEventListener("click", closeModal);
-    if (saveBtn) saveBtn.addEventListener("click", () => saveFile(file?.id));
-
-    if (textarea) {
-      textarea.addEventListener("keydown", (e) => {
-        if (e.key === "Tab") {
-          e.preventDefault();
-          const s = textarea.selectionStart;
-          const end = textarea.selectionEnd;
-          textarea.value =
-            textarea.value.substring(0, s) +
-            "    " +
-            textarea.value.substring(end);
-          textarea.selectionStart = textarea.selectionEnd = s + 4;
-        }
-      });
-    }
-  }, 0);
+  const textarea = form.querySelector("#file-content");
+  textarea?.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    event.preventDefault();
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    textarea.value = textarea.value.slice(0, start) + "    " + textarea.value.slice(end);
+    textarea.selectionStart = textarea.selectionEnd = start + 4;
+  });
 }
 
-let isSaving = false;
+async function saveFile(view, form, saveBtn, id) {
+  if (!project || view !== activeView || isSaving || !form.isConnected) return;
+  const projectId = project.id;
 
-async function saveFile(id = null) {
-  if (isSaving) return;
-
-  const name = document.getElementById("file-name").value.trim();
-  const content = document.getElementById("file-content").value;
+  const name = form.querySelector("#file-name").value.trim();
+  const content = form.querySelector("#file-content").value;
 
   if (!name) {
     showToast("Введите имя файла", "error");
     return;
   }
 
+  const initialContent = [...saveBtn.childNodes];
   isSaving = true;
-  const saveBtn = document.getElementById("save-file-btn");
-  if (saveBtn) {
-    saveBtn.disabled = true;
-    saveBtn.textContent = "Сохранение…";
-  }
+  saveBtn.disabled = true;
+  saveBtn.textContent = "Сохранение…";
 
   try {
-    if (id) {
+    if (id !== null) {
       await filesApi.update(id, { name, content });
-      showToast("Файл обновлён", "success");
     } else {
       await filesApi.create(
-        project.id,
+        projectId,
         name,
         content,
         getFileTypeFromName(name),
       );
-      showToast("Файл создан", "success");
     }
-    closeModal();
-    await loadProject(project.id);
+    if (!isCurrentProject(view, projectId)) return;
+    showToast(id === null ? "Файл создан" : "Файл обновлён", "success");
+    if (form.isConnected) closeModal();
+    await loadProject(projectId);
   } catch (error) {
-    showToast(error.message || "Ошибка сохранения", "error");
-    if (saveBtn) {
-      saveBtn.disabled = false;
-      saveBtn.innerHTML = '<i class="fas fa-save"></i> Сохранить';
+    if (isCurrentProject(view, projectId)) {
+      showToast(error?.message || "Ошибка сохранения", "error");
     }
   } finally {
-    isSaving = false;
+    if (view === activeView) isSaving = false;
+    if (saveBtn.isConnected) {
+      saveBtn.disabled = false;
+      saveBtn.replaceChildren(...initialContent);
+    }
   }
 }
 
-async function deleteFile(id) {
-  confirmModal("Удалить этот файл?", async () => {
+function deleteFile(id) {
+  const view = activeView;
+  if (!view || !project || id == null) return;
+  const projectId = project.id;
+  view.modalId = confirmModal("Удалить этот файл?", async () => {
+    if (!isCurrentProject(view, projectId)) return;
     try {
       await filesApi.delete(id);
+      if (!isCurrentProject(view, projectId)) return;
       showToast("Файл удалён", "success");
       if (selectedFile?.id === id) selectedFile = null;
-      await loadProject(project.id);
+      await loadProject(projectId);
     } catch (error) {
-      showToast(error.message || "Ошибка удаления", "error");
+      if (isCurrentProject(view, projectId)) showToast(error?.message || "Ошибка удаления", "error");
     }
   });
 }
 
 async function loadProject(projectId) {
+  if (!activeView) return;
+  const loadId = ++projectLoadId;
   try {
-    project = await projectsApi.getById(projectId);
+    const updatedProject = await projectsApi.getById(projectId);
+    if (loadId !== projectLoadId) return;
+    project = updatedProject;
 
     if (selectedFile) {
       selectedFile =
@@ -880,13 +890,14 @@ async function loadProject(projectId) {
 
     renderProject();
   } catch (error) {
+    if (loadId !== projectLoadId) return;
     const container = document.getElementById("project-content");
     if (container) {
       container.innerHTML = `
                 <div class="v1-empty">
                     <i class="fas fa-exclamation-triangle v1-empty-icon" style="color:var(--v1-red)" aria-hidden="true"></i>
                     <div class="v1-empty-h">Проект не найден</div>
-                    <p>${escapeHtml(error.message)}</p>
+                    <p>${escapeHtml(error?.message)}</p>
                     <a href="/projects" class="v1-btn v1-btn-primary" style="margin-top:var(--v1-space-4)">
                         <i class="fas fa-arrow-left"></i>
                         Назад к проектам
@@ -898,17 +909,24 @@ async function loadProject(projectId) {
 }
 
 export function mount(params) {
-  const projectId = params.id;
+  activeView = { modalId: null };
+  const projectId = params?.id;
   if (projectId) {
-    loadProject(projectId);
+    return loadProject(projectId);
   }
 }
 
 export function unmount() {
+  const view = activeView;
+  activeView = null;
+  isSaving = false;
+  ++projectLoadId;
+  destroyFileTree();
   teardownDragDropZone();
   if (uploadState?.active) cancelAllUploads(true);
   uploadState = null;
   renderUploadQueue();
   project = null;
   selectedFile = null;
+  if (view?.modalId && document.getElementById(`modal-${view.modalId}`)) closeModal();
 }

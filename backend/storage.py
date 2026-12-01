@@ -9,14 +9,13 @@
 from __future__ import annotations
 
 import os
+from functools import lru_cache
 
 S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL", "").rstrip("/")
 S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "")
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "")
 S3_BUCKET = os.getenv("S3_BUCKET", "")
 S3_REGION = os.getenv("S3_REGION", "ru-1")
-# Необязательный публичный базовый URL (например, если у бакета свой домен/CDN).
-# По умолчанию собирается как {endpoint}/{bucket} (path-style).
 S3_PUBLIC_URL_BASE = os.getenv("S3_PUBLIC_URL_BASE", "").rstrip("/")
 
 
@@ -24,6 +23,7 @@ def is_configured() -> bool:
     return bool(S3_ENDPOINT_URL and S3_ACCESS_KEY and S3_SECRET_KEY and S3_BUCKET)
 
 
+@lru_cache(maxsize=1)
 def _client():
     import boto3
     from botocore.config import Config

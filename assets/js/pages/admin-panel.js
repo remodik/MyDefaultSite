@@ -1,6 +1,8 @@
-import { adminPurchasesApi, adminApi, adminAutomuteApi, adminDonationsApi, API_URL } from "../api.js";
+import { adminPurchasesApi, adminApi, adminAutomuteApi, adminDonationsApi, apiFetch } from "../api.js";
 import { showToast, escapeHtml, formatDate, formatDateTime } from "../utils.js";
 import { closeModal, confirmModal, showModal } from "../components/modal.js";
+
+const LICENSE_PAGE_SIZE = 50;
 
 let users = [];
 let purchases = [];
@@ -11,7 +13,11 @@ let purchasesFilter = "";
 let donationsFilter = "";
 let licenseAdminSecret = "";
 let licenseFilter = null;
+let licenseOffset = 0;
+let licenseTotal = 0;
+let licenseListRequestId = 0;
 let licenses = [];
+let pageVersion = 0;
 
 export function render() {
   return `
@@ -106,11 +112,11 @@ function renderUsers() {
                             </td>
                             <td>
                                 <div class="v1-actions">
-                                    <button class="v1-btn v1-btn-sm toggle-role" data-id="${user.id}" data-role="${user.role}">
+                                    <button class="v1-btn v1-btn-sm toggle-role" data-id="${escapeHtml(user.id)}" data-role="${escapeHtml(user.role)}">
                                         <i class="fas fa-exchange-alt"></i>
                                         ${user.role === "admin" ? "Сделать пользователем" : "Сделать админом"}
                                     </button>
-                                    <button class="v1-btn v1-btn-sm reset-password" data-id="${user.id}" data-username="${escapeHtml(user.username)}">
+                                    <button class="v1-btn v1-btn-sm reset-password" data-id="${escapeHtml(user.id)}" data-username="${escapeHtml(user.username)}">
                                         <i class="fas fa-key"></i>
                                         Сброс пароля
                                     </button>
@@ -143,29 +149,38 @@ function renderUsers() {
   });
 }
 
-async function loadLicenses(filter = null) {
-  if (!licenseAdminSecret) return;
-  let url = `${API_URL}/api/admin/licenses?admin_secret=${encodeURIComponent(licenseAdminSecret)}`;
-  if (filter === true) url += "&used=true";
-  if (filter === false) url += "&used=false";
+async function loadLicenses(filter = null, offset = 0) {
+  const version = pageVersion;
+  const secret = licenseAdminSecret;
+  if (!secret) return;
+  const requestId = ++licenseListRequestId;
+  const query = new URLSearchParams({ limit: LICENSE_PAGE_SIZE, offset });
+  if (filter !== null) query.set("used", filter);
 
   try {
-    const resp = await fetch(url, { method: "GET" });
-    if (!resp.ok) {
-      const err = await resp.json().catch(() => ({}));
-      showToast(err.detail || "Ошибка загрузки ключей", "error");
+    const resp = await apiFetch(`/api/admin/licenses?${query}`, {
+      headers: { "X-Admin-Secret": secret },
+    });
+    const data = await resp.json().catch(() => null);
+    if (version !== pageVersion || requestId !== licenseListRequestId || licenseAdminSecret !== secret) return;
+    if (!resp.ok || !data) {
+      showToast(data?.detail || "Ошибка загрузки ключей", "error");
       return;
     }
-    const data = await resp.json();
     licenses = data.items || [];
     licenseFilter = filter;
+    licenseOffset = offset;
+    licenseTotal = data.total;
     if (activeTab === "licenses") renderLicenses();
   } catch (e) {
-    showToast("Ошибка сети", "error");
+    if (version === pageVersion && requestId === licenseListRequestId && licenseAdminSecret === secret) {
+      showToast("Ошибка сети", "error");
+    }
   }
 }
 
 async function generateLicenseKey() {
+  const version = pageVersion;
   const secret = document.getElementById("license-secret-input")?.value.trim();
   if (!secret) {
     showToast("Введите admin_secret", "warning");
@@ -181,24 +196,28 @@ async function generateLicenseKey() {
   }
 
   try {
-    const resp = await fetch(
-      `${API_URL}/api/generate_key?admin_secret=${encodeURIComponent(secret)}`,
-      { method: "GET" },
-    );
-    const data = await resp.json();
-    if (!resp.ok) {
-      showToast(data.detail || "Ошибка генерации", "error");
+    const resp = await apiFetch("/api/generate_key", {
+      method: "POST",
+      headers: { "X-Admin-Secret": secret },
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (version !== pageVersion || licenseAdminSecret !== secret) return;
+    if (!resp.ok || !data?.key) {
+      showToast(data?.detail || "Ошибка генерации", "error");
       return;
     }
+    await loadLicenses(licenseFilter);
+    if (version !== pageVersion || licenseAdminSecret !== secret) return;
     const display = document.getElementById("generated-key-display");
     if (display) {
       display.textContent = data.key;
-      display.parentElement.classList.remove("hidden");
+      document.getElementById("generated-key-wrapper")?.classList.remove("hidden");
     }
     showToast("Ключ сгенерирован!", "success");
-    await loadLicenses(licenseFilter);
   } catch (e) {
-    showToast("Ошибка сети", "error");
+    if (version === pageVersion && licenseAdminSecret === secret) {
+      showToast("Ошибка сети", "error");
+    }
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -226,7 +245,6 @@ function renderLicenses() {
                             type="password"
                             class="v1-input"
                             placeholder="LICENSE_ADMIN_SECRET"
-                            value="${escapeHtml(licenseAdminSecret)}"
                         >
                     </div>
                     <button id="gen-key-btn" class="v1-btn v1-btn-primary">
@@ -291,7 +309,7 @@ function renderLicenses() {
                               .map(
                                 (lic) => `
                                 <tr>
-                                    <td>${lic.id}</td>
+                                    <td>${escapeHtml(lic.id)}</td>
                                     <td>
                                         <code>${escapeHtml(lic.key)}</code>
                                     </td>
@@ -315,12 +333,22 @@ function renderLicenses() {
                               .join("")}
                         </tbody>
                     </table>
-                    <p class="v1-table-summary">Всего: ${licenses.length}</p>
                 `
                 }
             </div>
+            ${licenseTotal || licenseOffset ? `
+            <div class="v1-actions v1-actions-between">
+                <span class="v1-muted">Всего: ${escapeHtml(licenseTotal)}</span>
+                <div class="v1-actions">
+                    <button class="v1-btn v1-btn-sm" type="button" data-license-offset="${Math.max(0, licenseOffset - LICENSE_PAGE_SIZE)}" ${licenseOffset === 0 ? "disabled" : ""}>Назад</button>
+                    <button class="v1-btn v1-btn-sm" type="button" data-license-offset="${licenseOffset + LICENSE_PAGE_SIZE}" ${licenseOffset + LICENSE_PAGE_SIZE >= licenseTotal ? "disabled" : ""}>Далее</button>
+                </div>
+            </div>
+            ` : ""}
         </div>
     `;
+
+  document.getElementById("license-secret-input").value = licenseAdminSecret;
 
   document
     .getElementById("gen-key-btn")
@@ -362,10 +390,9 @@ function renderLicenses() {
     });
   });
 
-  const keyDisplay = document.getElementById("generated-key-display");
-  if (keyDisplay?.textContent) {
-    keyDisplay.parentElement.parentElement.classList.remove("hidden");
-  }
+  container.querySelectorAll("[data-license-offset]").forEach((btn) => {
+    btn.addEventListener("click", () => loadLicenses(licenseFilter, Number(btn.dataset.licenseOffset)));
+  });
 }
 
 function getPurchaseStatusClass(status) {
@@ -399,17 +426,6 @@ function renderPurchases() {
   const container = document.getElementById("admin-content");
   if (!container) return;
 
-  if (purchases.length === 0) {
-    container.innerHTML = `
-            <div class="v1-empty">
-                <i class="fas fa-shopping-cart v1-empty-icon" aria-hidden="true"></i>
-                <div class="v1-empty-h">Покупок пока нет</div>
-                <p>Здесь будут отображаться оплаты курсов и разделов</p>
-            </div>
-        `;
-    return;
-  }
-
   container.innerHTML = `
         <div class="v1-vstack">
             <div class="v1-actions v1-actions-end">
@@ -421,6 +437,7 @@ function renderPurchases() {
                 </select>
             </div>
 
+            ${purchases.length ? `
             <div class="v1-table-wrap">
                 <table class="v1-table">
                     <thead>
@@ -472,6 +489,12 @@ function renderPurchases() {
                     </tbody>
                 </table>
             </div>
+            ` : `
+            <div class="v1-empty">
+                <i class="fas fa-shopping-cart v1-empty-icon" aria-hidden="true"></i>
+                <div class="v1-empty-h">${purchasesFilter ? "Покупок с этим статусом нет" : "Покупок пока нет"}</div>
+            </div>
+            `}
         </div>
     `;
 
@@ -507,17 +530,6 @@ function renderDonations() {
   const container = document.getElementById("admin-content");
   if (!container) return;
 
-  if (donations.length === 0) {
-    container.innerHTML = `
-            <div class="v1-empty">
-                <i class="fas fa-heart v1-empty-icon" aria-hidden="true"></i>
-                <div class="v1-empty-h">Донатов пока нет</div>
-                <p>Здесь появятся пожертвования через ЮKassa</p>
-            </div>
-        `;
-    return;
-  }
-
   const completed = donations.filter((d) => d.status === "completed");
   const total = completed.reduce((sum, d) => sum + Number(d.amount || 0), 0);
 
@@ -537,6 +549,7 @@ function renderDonations() {
                 </select>
             </div>
 
+            ${donations.length ? `
             <div class="v1-table-wrap">
                 <table class="v1-table">
                     <thead>
@@ -569,6 +582,12 @@ function renderDonations() {
                     </tbody>
                 </table>
             </div>
+            ` : `
+            <div class="v1-empty">
+                <i class="fas fa-heart v1-empty-icon" aria-hidden="true"></i>
+                <div class="v1-empty-h">${donationsFilter ? "Донатов с этим статусом нет" : "Донатов пока нет"}</div>
+            </div>
+            `}
         </div>
     `;
 
@@ -715,9 +734,12 @@ function renderAutomute() {
 }
 
 async function loadAutomutePurchases() {
+  const version = pageVersion;
   try {
-    automutePurchases = await adminAutomuteApi.getPurchases();
+    const items = await adminAutomuteApi.getPurchases();
+    if (version === pageVersion) automutePurchases = items;
   } catch (e) {
+    if (version !== pageVersion) return;
     automutePurchases = [];
     showToast(e.message || "Ошибка загрузки покупок AutoMute", "error");
   }
@@ -792,16 +814,20 @@ function fallbackCopyTextToClipboard(text) {
 }
 
 async function resetUserPassword(userId, username) {
+  const version = pageVersion;
   confirmModal(
     `Сбросить пароль пользователя ${username}? Будет сгенерирован новый случайный пароль.`,
     async () => {
+      if (version !== pageVersion) return;
       try {
         const response = await adminApi.resetUserPassword(userId);
+        if (version !== pageVersion) return;
         const message = response.message || "";
         const newPassword = message.replace("Password reset to ", "");
 
         showNewPasswordModal(username, newPassword);
       } catch (error) {
+        if (version !== pageVersion) return;
         showToast(error.message || "Ошибка сброса пароля", "error");
       }
     },
@@ -830,8 +856,11 @@ async function updatePurchaseStatus(purchaseId, status, button = null) {
 }
 
 async function loadUsers() {
+  const version = pageVersion;
   try {
-    users = await adminApi.getUsers();
+    const items = await adminApi.getUsers();
+    if (version !== pageVersion) return;
+    users = items;
     if (activeTab === "users") {
       renderUsers();
     }
@@ -841,30 +870,40 @@ async function loadUsers() {
 }
 
 async function loadPurchases(status = null) {
+  const version = pageVersion;
   try {
-    purchases = await adminPurchasesApi.getAll(status);
+    const items = await adminPurchasesApi.getAll(status);
+    if (version !== pageVersion || purchasesFilter !== (status ?? "")) return;
+    purchases = items;
     if (activeTab === "purchases") {
       renderPurchases();
     }
   } catch (error) {
+    if (version !== pageVersion || purchasesFilter !== (status ?? "")) return;
     showToast(error.message || "Ошибка загрузки покупок", "error");
   }
 }
 
 async function loadDonations(status = null) {
+  const version = pageVersion;
   try {
-    donations = await adminDonationsApi.getAll(status);
+    const items = await adminDonationsApi.getAll(status);
+    if (version !== pageVersion || donationsFilter !== (status ?? "")) return;
+    donations = items;
     if (activeTab === "donations") {
       renderDonations();
     }
   } catch (error) {
+    if (version !== pageVersion || donationsFilter !== (status ?? "")) return;
     showToast(error.message || "Ошибка загрузки донатов", "error");
   }
 }
 
 export async function mount() {
+  const version = ++pageVersion;
   activeTab = "users";
   purchasesFilter = "";
+  donationsFilter = "";
 
   await Promise.all([
     loadUsers(),
@@ -874,6 +913,7 @@ export async function mount() {
     loadDonations(),
   ]);
 
+  if (version !== pageVersion) return;
   const tabUsers = document.getElementById("tab-users");
   const tabLicenses = document.getElementById("tab-licenses");
   const tabPurchases = document.getElementById("tab-purchases");
@@ -894,11 +934,20 @@ export async function mount() {
 }
 
 export function unmount() {
+  pageVersion += 1;
   users = [];
   purchases = [];
   automutePurchases = [];
   donations = [];
+  licenses = [];
+  licenseAdminSecret = "";
+  licenseFilter = null;
+  licenseOffset = 0;
+  licenseTotal = 0;
   activeTab = "users";
   purchasesFilter = "";
   donationsFilter = "";
+  const secretInput = document.getElementById("license-secret-input");
+  if (secretInput) secretInput.value = "";
+  if (document.getElementById("new-password-value")) closeModal();
 }

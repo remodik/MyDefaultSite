@@ -7,12 +7,11 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-
-from sqlalchemy import Boolean, DateTime, Float, Index, Integer, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
-
+from core.time import UTCDateTime, utc_now
 from database import Base
+from datetime import datetime
+from sqlalchemy import Boolean, Float, Index, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
 
 
 class VaultNote(Base):
@@ -31,7 +30,7 @@ class VaultNote(Base):
     size: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     frontmatter: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
-    indexed_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    indexed_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class VaultLink(Base):

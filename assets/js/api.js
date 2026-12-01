@@ -5,31 +5,28 @@ const API_URL = (function() {
     return '';
 })();
 
-export function resolveApiUrl(url) {
-    const value = String(url || '').trim();
-    if (!value) return '';
-    if (/^https?:\/\//i.test(value) || value.startsWith('data:') || value.startsWith('blob:')) {
+export function resolveApiUrl(url, { allowDataImage = false } = {}) {
+    const value = String(url ?? '').trim();
+    if (!value || /[\u0000-\u0020\u007f\\]/.test(value)) return '';
+    if (allowDataImage && /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[a-z0-9+/]+={0,2}$/i.test(value)) {
         return value;
     }
-
-    if (value.startsWith('//')) {
-        return `${window.location.protocol}${value}`;
+    if (/^https?:\/\//i.test(value)) {
+        try {
+            const parsed = new URL(value);
+            return parsed.username || parsed.password ? '' : parsed.href;
+        } catch {
+            return '';
+        }
     }
-
-    if (!API_URL) {
-        return value;
-    }
-
-    const base = API_URL.replace(/\/+$/, '');
-    if (value.startsWith('/')) {
-        return `${base}${value}`;
-    }
-
-    return `${base}/${value}`;
+    if (!value.startsWith('/') || value.startsWith('//')) return '';
+    return `${API_URL.replace(/\/+$/, '')}${value}`;
 }
 
-function getToken() {
-    return localStorage.getItem('auth_token');
+export async function apiFetch(endpoint, { expireSession = true, ...options } = {}) {
+    const response = await fetch(`${API_URL}${endpoint}`, { ...options, credentials: 'include' });
+    if (response.status === 401 && expireSession) window.dispatchEvent(new CustomEvent('auth-expired'));
+    return response;
 }
 
 // Читает файл и возвращает его содержимое в base64 (без data:-префикса).
@@ -46,69 +43,42 @@ function fileToBase64(file) {
     });
 }
 
-async function apiRequest(endpoint, options = {}) {
-    const token = getToken();
-    
-    const headers = {
-        'Content-Type': 'application/json',
-        ...options.headers,
-    };
-    
-    if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-    }
-    
-    const config = {
+async function apiRequest(endpoint, { responseType = 'json', ...options } = {}) {
+    const response = await apiFetch(endpoint, {
         ...options,
-        headers,
-    };
-    
-    const response = await fetch(`${API_URL}${endpoint}`, config);
-    
-    if (response.status === 401) {
-        localStorage.removeItem('auth_token');
-        localStorage.removeItem('user');
-        window.dispatchEvent(new CustomEvent('auth-changed'));
-        throw new Error('Для выполнения этого действия нужно авторизоваться на сайте.');
-    }
-    
-    if (!response.ok) {
-        const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-        throw new Error(error.detail || 'Request failed');
-    }
-    
-    return response.json();
+        headers: { 'Content-Type': 'application/json', ...options.headers },
+    });
+    return readApiResponse(response, responseType);
 }
 
 async function formDataRequest(endpoint, formData, options = {}) {
-    const token = getToken();
-    const headers = {
-        ...options.headers,
-    };
+    const response = await apiFetch(endpoint, { ...options, body: formData });
+    return readApiResponse(response);
+}
 
-    if (token) {
-        headers.Authorization = `Bearer ${token}`;
+export function extractErrorMessage(error) {
+    const detail = error?.detail;
+    if (typeof detail === 'string') return detail;
+    if (Array.isArray(detail)) {
+        return detail.map((entry) => entry?.msg).filter((message) => typeof message === 'string').join('. ');
     }
+    return '';
+}
 
-    const response = await fetch(`${API_URL}${endpoint}`, {
-        ...options,
-        headers,
-        body: formData,
-    });
-
-    if (response.status === 401) {
-        localStorage.removeItem('auth_token');
-        localStorage.removeItem('user');
-        window.dispatchEvent(new CustomEvent('auth-changed'));
-        throw new Error('Для выполнения этого действия нужно авторизоваться на сайте.');
-    }
-
+export async function readApiResponse(response, responseType = 'json') {
+    if (response.status === 204 || response.status === 205) return null;
+    const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    const isJson = contentType === 'application/json' || contentType?.endsWith('+json');
     if (!response.ok) {
-        const error = await response.json().catch(() => ({ detail: 'Request failed' }));
-        throw new Error(error.detail || 'Request failed');
+        const error = isJson ? await response.json().catch(() => null) : null;
+        throw Object.assign(new Error(extractErrorMessage(error) || `HTTP ${response.status}`), {
+            status: response.status,
+        });
     }
-
-    return response.json();
+    if (responseType === 'blob') return response.blob();
+    if (!isJson) return null;
+    const body = await response.text();
+    return body.trim() ? JSON.parse(body) : null;
 }
 
 export const authApi = {
@@ -116,6 +86,7 @@ export const authApi = {
         const body = { username, password };
         if (email) body.email = email;
         return apiRequest('/api/auth/register', {
+            expireSession: false,
             method: 'POST',
             body: JSON.stringify(body),
         });
@@ -123,6 +94,7 @@ export const authApi = {
     
     async login(username, password) {
         return apiRequest('/api/auth/login', {
+            expireSession: false,
             method: 'POST',
             body: JSON.stringify({ username, password }),
         });
@@ -130,13 +102,18 @@ export const authApi = {
 
     async googleLogin(credential) {
         return apiRequest('/api/auth/google', {
+            expireSession: false,
             method: 'POST',
             body: JSON.stringify({ credential }),
         });
     },
     
-    async getMe() {
-        return apiRequest('/api/auth/me');
+    async getMe(options) {
+        return apiRequest('/api/auth/me', options);
+    },
+
+    async logout() {
+        return apiRequest('/api/auth/logout', { method: 'POST' });
     },
     
     async requestPasswordReset(email) {
@@ -152,6 +129,7 @@ export const authApi = {
 
     async resetPassword(token, newPassword) {
         return apiRequest('/api/auth/password-reset', {
+            expireSession: false,
             method: 'POST',
             body: JSON.stringify({
                 token,
@@ -167,7 +145,7 @@ export const projectsApi = {
     },
     
     async getById(id) {
-        return apiRequest(`/api/projects/${id}`);
+        return apiRequest(`/api/projects/${encodeURIComponent(id)}`);
     },
     
     async create(name, description = '') {
@@ -178,14 +156,14 @@ export const projectsApi = {
     },
     
     async update(id, data) {
-        return apiRequest(`/api/projects/${id}`, {
+        return apiRequest(`/api/projects/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     },
     
     async delete(id) {
-        return apiRequest(`/api/projects/${id}`, {
+        return apiRequest(`/api/projects/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     },
@@ -193,7 +171,7 @@ export const projectsApi = {
 
 export const filesApi = {
     async getById(id) {
-        return apiRequest(`/api/files/${id}`);
+        return apiRequest(`/api/files/${encodeURIComponent(id)}`);
     },
     
     async create(projectId, name, content = '', fileType = '', parentPath = '', isFolder = false) {
@@ -211,7 +189,6 @@ export const filesApi = {
     },
     
     async upload(projectId, file, parentPath = '', signal) {
-        const token = getToken();
         // Содержимое отправляем в base64, иначе WAF перед бэкендом блокирует
         // загрузку файлов с «кодом» (видит SQL/shell-паттерны в теле и режет 403).
         const b64 = await fileToBase64(file);
@@ -223,38 +200,23 @@ export const filesApi = {
             formData.append('parent_path', parentPath);
         }
 
-        const response = await fetch(`${API_URL}/api/files/upload`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${token}`,
-            },
-            body: formData,
-            signal,
-        });
-        
-        if (!response.ok) {
-            const error = await response.json().catch(() => ({ detail: 'Upload failed' }));
-            throw new Error(error.detail);
-        }
-        
-        return response.json();
+        return formDataRequest('/api/files/upload', formData, { method: 'POST', signal });
     },
-    
     async update(id, data) {
-        return apiRequest(`/api/files/${id}`, {
+        return apiRequest(`/api/files/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     },
     
     async delete(id) {
-        return apiRequest(`/api/files/${id}`, {
+        return apiRequest(`/api/files/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     },
 
     async move(id, newParentPath) {
-        return apiRequest(`/api/files/${id}/move`, {
+        return apiRequest(`/api/files/${encodeURIComponent(id)}/move`, {
             method: 'PUT',
             body: JSON.stringify({
                 new_parent_path: newParentPath,
@@ -263,7 +225,7 @@ export const filesApi = {
     },
 
     async rename(id, newName) {
-        return apiRequest(`/api/files/${id}/rename?new_name=${encodeURIComponent(newName)}`, {
+        return apiRequest(`/api/files/${encodeURIComponent(id)}/rename?new_name=${encodeURIComponent(newName)}`, {
             method: 'PUT',
         });
     },
@@ -293,14 +255,14 @@ export const servicesApi = {
     },
     
     async update(id, data) {
-        return apiRequest(`/api/services/${id}`, {
+        return apiRequest(`/api/services/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     },
     
     async delete(id) {
-        return apiRequest(`/api/services/${id}`, {
+        return apiRequest(`/api/services/${encodeURIComponent(id)}`, {
             method: 'DELETE',
         });
     },
@@ -333,13 +295,13 @@ export const adminApi = {
     },
     
     async updateUserRole(userId, role) {
-        return apiRequest(`/api/admin/users/${userId}/role?role=${role}`, {
+        return apiRequest(`/api/admin/users/${encodeURIComponent(userId)}/role?role=${encodeURIComponent(role)}`, {
             method: 'PUT',
         });
     },
     
     async resetUserPassword(userId) {
-        return apiRequest(`/api/admin/reset-password/${userId}`, {
+        return apiRequest(`/api/admin/reset-password/${encodeURIComponent(userId)}`, {
             method: 'POST',
         });
     },
@@ -408,18 +370,18 @@ export const conversationsApi = {
         const params = new URLSearchParams();
         params.set('limit', String(limit));
         if (before) params.set('before', before);
-        return apiRequest(`/api/conversations/${conversationId}/messages?${params.toString()}`);
+        return apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/messages?${params.toString()}`);
     },
 
     async sendMessage(conversationId, text) {
-        return apiRequest(`/api/conversations/${conversationId}/messages`, {
+        return apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
             method: 'POST',
             body: JSON.stringify({ text }),
         });
     },
 };
 
-export function createChatWebSocket(token, onMessage, onOpen, onClose, onError) {
+export function createChatWebSocket(onMessage, onOpen, onClose, onError) {
     let wsUrl;
     if (API_URL) {
         const wsProtocol = API_URL.startsWith('https') ? 'wss' : 'ws';
@@ -430,7 +392,7 @@ export function createChatWebSocket(token, onMessage, onOpen, onClose, onError) 
         wsUrl = `${wsProtocol}//${loc.host}`;
     }
     
-    const ws = new WebSocket(`${wsUrl}/api/ws/chat?token=${token}`);
+    const ws = new WebSocket(`${wsUrl}/api/ws/chat`, ['chat']);
 
     // Пока чат открыт, живое состояние сокета — самый точный сигнал для
     // индикатора связи в статус-баре (слушатель в navbar.js).
@@ -471,7 +433,7 @@ export function clearChatWebSocketStatus() {
     emitBackendStatus('inactive');
 }
 
-export { API_URL, getToken };
+export { API_URL };
 
 export const coursesApi = {
     async getAll() {
@@ -481,7 +443,7 @@ export const coursesApi = {
         return apiRequest('/api/courses/all');
     },
     async getById(id) {
-        return apiRequest(`/api/courses/${id}`);
+        return apiRequest(`/api/courses/${encodeURIComponent(id)}`);
     },
     async create(data) {
         return apiRequest('/api/courses', {
@@ -490,40 +452,40 @@ export const coursesApi = {
         });
     },
     async update(id, data) {
-        return apiRequest(`/api/courses/${id}`, {
+        return apiRequest(`/api/courses/${encodeURIComponent(id)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     },
     async delete(id) {
-        return apiRequest(`/api/courses/${id}`, { method: 'DELETE' });
+        return apiRequest(`/api/courses/${encodeURIComponent(id)}`, { method: 'DELETE' });
     },
     async createPart(courseId, data) {
-        return apiRequest(`/api/courses/${courseId}/parts`, {
+        return apiRequest(`/api/courses/${encodeURIComponent(courseId)}/parts`, {
             method: 'POST',
             body: JSON.stringify(data),
         });
     },
     async updatePart(courseId, partId, data) {
-        return apiRequest(`/api/courses/${courseId}/parts/${partId}`, {
+        return apiRequest(`/api/courses/${encodeURIComponent(courseId)}/parts/${encodeURIComponent(partId)}`, {
             method: 'PUT',
             body: JSON.stringify(data),
         });
     },
     async deletePart(courseId, partId) {
-        return apiRequest(`/api/courses/${courseId}/parts/${partId}`, {
+        return apiRequest(`/api/courses/${encodeURIComponent(courseId)}/parts/${encodeURIComponent(partId)}`, {
             method: 'DELETE',
         });
     },
     async getPartContent(courseId, partId) {
-        return apiRequest(`/api/courses/${courseId}/parts/${partId}/content`);
+        return apiRequest(`/api/courses/${encodeURIComponent(courseId)}/parts/${encodeURIComponent(partId)}/content`);
     },
     async purchaseCourse(courseId) {
-        return apiRequest(`/api/courses/${courseId}/purchase`, { method: 'POST' });
+        return apiRequest(`/api/courses/${encodeURIComponent(courseId)}/purchase`, { method: 'POST' });
     },
     async purchasePart(courseId, partId) {
         return apiRequest(
-            `/api/courses/${courseId}/parts/${partId}/purchase`,
+            `/api/courses/${encodeURIComponent(courseId)}/parts/${encodeURIComponent(partId)}/purchase`,
             { method: 'POST' },
         );
     },
@@ -539,7 +501,7 @@ export const adminPurchasesApi = {
     },
     async updateStatus(purchaseId, status) {
         return apiRequest(
-            `/api/admin/purchases/${purchaseId}/status?status=${encodeURIComponent(status)}`,
+            `/api/admin/purchases/${encodeURIComponent(purchaseId)}/status?status=${encodeURIComponent(status)}`,
             { method: 'PUT' },
         );
     },
@@ -563,7 +525,10 @@ export const automuteApi = {
         return apiRequest('/api/automute/me/subscription');
     },
     async getMyLogs(limit = 50, offset = 0) {
-        return apiRequest(`/api/automute/me/logs?limit=${limit}&offset=${offset}`);
+        return apiRequest(`/api/automute/me/logs?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`);
+    },
+    async getScreenshot(logId) {
+        return apiRequest(`/api/automute/log/${encodeURIComponent(logId)}/screenshot`, { responseType: 'blob' });
     },
 };
 
@@ -573,9 +538,9 @@ export const adminAutomuteApi = {
         return apiRequest(`/api/automute/admin/purchases${qs}`);
     },
     async confirmPurchase(purchaseId) {
-        return apiRequest(`/api/automute/admin/purchases/${purchaseId}/confirm`, { method: 'POST' });
+        return apiRequest(`/api/automute/admin/purchases/${encodeURIComponent(purchaseId)}/confirm`, { method: 'POST' });
     },
     async cancelPurchase(purchaseId) {
-        return apiRequest(`/api/automute/admin/purchases/${purchaseId}/cancel`, { method: 'POST' });
+        return apiRequest(`/api/automute/admin/purchases/${encodeURIComponent(purchaseId)}/cancel`, { method: 'POST' });
     },
 };

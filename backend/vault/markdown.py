@@ -13,15 +13,12 @@ HTML проходит через nh3: содержимое заметки счи
 from __future__ import annotations
 
 import html
+import nh3
 import posixpath
 import re
+import yaml
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Any, Protocol
-from urllib.parse import quote, unquote
-
-import nh3
-import yaml
 from markdown_it import MarkdownIt
 from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline
@@ -30,6 +27,8 @@ from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
 from mdit_py_plugins.front_matter import front_matter_plugin
 from mdit_py_plugins.tasklists import tasklists_plugin
+from typing import Any, Protocol
+from urllib.parse import quote, unquote
 
 # Вложенность ![[embed]]: заметка A встраивает B, B встраивает C. Глубже —
 # обычная ссылка. Вместе со стеком путей это защищает и от циклов (A → B → A).

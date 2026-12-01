@@ -1,17 +1,23 @@
 from __future__ import annotations
 
-import json
-import os
-from datetime import datetime, timedelta
+import hmac
+from datetime import timedelta
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from core.limiter import client_ip as _client_ip
+from core.limiter import limiter
+from core.time import utc_now
 from database import get_session
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from license.models import License, LicenseLog
 from license.schemas import (
     ActivateRequest,
@@ -29,47 +35,40 @@ from license.utils import (
     dt_to_ms,
     generate_license_key,
     generate_offline_token,
-    sign_response,
+    signed_response,
 )
-
-limiter = Limiter(key_func=get_remote_address)
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 LICENSE_OFFLINE_DAYS = 30
 
 license_router = APIRouter(prefix="/api", tags=["license"])
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
-async def _log(
+def _log(
     session: AsyncSession,
     event: str,
-    hwid: str | None = None,
-    key: str | None = None,
-    ip: str | None = None,
-    details: dict | None = None,
+    hwid: str,
+    key: str,
+    ip: str,
 ) -> None:
-    log = LicenseLog(
+    session.add(LicenseLog(
         event=event,
         hwid=hwid,
         key=key,
         ip=ip,
-        details=json.dumps(details, ensure_ascii=False) if details else None,
-        created_at=datetime.now(),
-    )
-    session.add(log)
+        created_at=utc_now(),
+    ))
 
 
-def _get_admin_secret() -> str:
-    secret = os.getenv("LICENSE_ADMIN_SECRET", "")
-    if not secret:
-        raise RuntimeError("LICENSE_ADMIN_SECRET не задан")
-    return secret
+def _require_admin_secret(request: Request, response: Response, admin_secret: str | None) -> None:
+    expected = getattr(request.app.state, "license_admin_secret", None)
+    if not expected:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Сервис лицензирования недоступен")
+    if not admin_secret or not hmac.compare_digest(admin_secret.encode("utf-8"), expected):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Неверный admin_secret")
+    response.headers["Cache-Control"] = "private, no-store"
 
 
 @license_router.post(
@@ -92,29 +91,24 @@ async def activate_license(
     lic = result.scalar_one_or_none()
 
     if lic is None:
-        await _log(session, "activate_check_fail", body.hwid, body.code, ip,
-                   {"reason": "key_not_found"})
-        await session.commit()
         payload = {"success": False, "message": "Неверный ключ"}
-        return {**payload, "sign": sign_response(payload)}
+        return signed_response(payload)
 
     if lic.used and lic.hwid != body.hwid:
-        await _log(session, "activate_check_fail", body.hwid, body.code, ip,
-                   {"reason": "key_used", "bound_hwid": lic.hwid})
-        await session.commit()
         payload = {"success": False, "message": "Ключ уже использован"}
-        return {**payload, "sign": sign_response(payload)}
+        return signed_response(payload)
 
-    await _log(session, "activate_check_ok", body.hwid, body.code, ip)
+    _log(session, "activate_check_ok", body.hwid, body.code, ip)
     await session.commit()
     payload = {"success": True, "message": "Ключ принят, требуется подтверждение"}
-    return {**payload, "sign": sign_response(payload)}
+    return signed_response(payload)
 
 
 @license_router.post(
     "/confirm",
     response_model=ConfirmResponse,
     response_model_exclude_none=True,
+    responses={403: {"description": "Ключ уже использован или лицензия истекла"}},
     summary="Подтверждение активации (запись в БД, идемпотентно)",
 )
 @limiter.limit("5/minute")
@@ -125,68 +119,48 @@ async def confirm_license(
 ) -> dict[str, Any]:
     ip = _client_ip(request)
 
-    result = await session.execute(
-        select(License).where(License.key == body.code).with_for_update()
+    lic = await session.scalar(
+        update(License)
+        .where(License.key == body.code, License.used.is_(False))
+        .values(used=True, hwid=body.hwid)
+        .returning(License)
     )
-    lic = result.scalar_one_or_none()
+    activated = lic is not None
+    if not activated:
+        lic = await session.scalar(select(License).where(License.key == body.code))
 
     if lic is None:
-        await _log(session, "confirm_fail", body.hwid, body.code, ip,
-                   {"reason": "key_not_found"})
-        await session.commit()
         payload = {"success": False, "message": "Неверный ключ"}
-        return {**payload, "sign": sign_response(payload)}
+        return signed_response(payload)
 
-    now = datetime.now()
+    now = utc_now()
 
-    if (
-        lic.used
-        and lic.hwid == body.hwid
-        and lic.expires_at
-        and lic.expires_at > now
-        and lic.offline_token
-    ):
-        await _log(session, "confirm_repeat", body.hwid, body.code, ip)
-        await session.commit()
-        payload = {
-            "success": True,
-            "message": "Лицензия уже активирована",
-            "offlineToken": lic.offline_token,
-            "expiresAt": dt_to_ms(lic.expires_at),
-        }
-        return {**payload, "sign": sign_response(payload)}
-
-    if lic.used and lic.hwid != body.hwid:
-        await _log(session, "confirm_fail", body.hwid, body.code, ip,
-                   {"reason": "key_used", "bound_hwid": lic.hwid})
-        await session.commit()
-        payload = {"success": False, "message": "Ключ уже использован"}
-        return {**payload, "sign": sign_response(payload)}
-
-    if lic.expires_at and lic.expires_at > now:
-        expires_at = lic.expires_at
+    expires_at = lic.expires_at
+    if activated:
+        if expires_at is None or expires_at <= now:
+            expires_at = now + timedelta(days=LICENSE_OFFLINE_DAYS)
+        lic.activated_at = now
+        lic.expires_at = expires_at
     else:
-        expires_at = now + timedelta(days=LICENSE_OFFLINE_DAYS)
+        if lic.hwid != body.hwid:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ключ уже использован")
+        if expires_at is None or expires_at <= now:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Лицензия истекла")
 
     expires_ms = dt_to_ms(expires_at)
-    offline_token = generate_offline_token(body.hwid, expires_ms)
-
-    lic.used = True
-    lic.hwid = body.hwid
-    lic.activated_at = now
-    lic.expires_at = expires_at
+    offline_token = generate_offline_token(body.hwid, expires_ms, license_key=lic.key)
     lic.offline_token = offline_token
 
-    await _log(session, "confirm_ok", body.hwid, body.code, ip)
-    await session.commit()
-
+    _log(session, "confirm_ok" if activated else "confirm_repeat", body.hwid, body.code, ip)
     payload = {
         "success": True,
-        "message": "Лицензия активирована",
+        "message": "Лицензия активирована" if activated else "Лицензия уже активирована",
         "offlineToken": offline_token,
         "expiresAt": expires_ms,
     }
-    return {**payload, "sign": sign_response(payload)}
+    response = signed_response(payload)
+    await session.commit()
+    return response
 
 
 @license_router.post(
@@ -214,60 +188,46 @@ async def check_license(
     )
     lic = result.scalars().first()
 
-    now = datetime.now()
+    now = utc_now()
     valid = bool(
         lic
         and lic.expires_at
         and lic.expires_at > now
     )
 
-    if not valid:
-        await _log(session, "check_fail", body.hwid, None, ip)
-    else:
-        await _log(session, "check", body.hwid, lic.key, ip)
+    if valid:
+        _log(session, "check", body.hwid, lic.key, ip)
+        await session.commit()
 
-    await session.commit()
-
-    payload = {
-        "valid": valid,
-        "expires_at": dt_to_iso(lic.expires_at) if lic else None,
-    }
-    return {**payload, "sign": sign_response(payload)}
+    payload: dict[str, Any] = {"valid": valid}
+    if lic and lic.expires_at is not None:
+        payload["expires_at"] = dt_to_iso(lic.expires_at)
+    return signed_response(payload)
 
 
-@license_router.get(
+@license_router.post(
     "/generate_key",
     response_model=GenerateKeyResponse,
     summary="Генерация нового лицензионного ключа",
 )
+@limiter.limit("10/minute")
 async def generate_key(
     request: Request,
-    admin_secret: str = Query(..., alias="admin_secret",
-                              description="Секрет администратора"),
+    response: Response,
+    admin_secret: str | None = Header(None, alias="X-Admin-Secret", description="Секрет администратора"),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    expected = _get_admin_secret()
-    if admin_secret != expected:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Неверный admin_secret",
-        )
-
+    _require_admin_secret(request, response, admin_secret)
     for _ in range(10):
         key = generate_license_key()
-        exists = await session.execute(
-            select(License).where(License.key == key)
-        )
-        if not exists.scalar_one_or_none():
-            break
-    else:
-        raise HTTPException(status_code=500, detail="Не удалось сгенерировать уникальный ключ")
-
-    lic = License(key=key, used=False, created_at=datetime.now())
-    session.add(lic)
-    await session.commit()
-
-    return {"key": key}
+        session.add(License(key=key, used=False, created_at=utc_now()))
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+        else:
+            return {"key": key}
+    raise HTTPException(status_code=500, detail="Не удалось сгенерировать уникальный ключ")
 
 
 @license_router.get(
@@ -275,21 +235,28 @@ async def generate_key(
     response_model=LicenseListResponse,
     summary="Список всех ключей (только для администратора)",
 )
+@limiter.limit("30/minute")
 async def list_licenses(
     request: Request,
-    admin_secret: str = Query(..., alias="admin_secret"),
+    response: Response,
+    admin_secret: str | None = Header(None, alias="X-Admin-Secret", description="Секрет администратора"),
     used: bool | None = Query(None, description="Фильтр: true=использованные, false=свободные"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    expected = _get_admin_secret()
-    if admin_secret != expected:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Неверный admin_secret")
-
-    query = select(License).order_by(License.created_at.desc())
-    if used is not None:
-        query = query.where(License.used.is_(used))
-
-    result = await session.execute(query)
+    _require_admin_secret(request, response, admin_secret)
+    filters = () if used is None else (License.used.is_(used),)
+    total = await session.scalar(select(func.count()).select_from(License).where(*filters))
+    if offset >= total:
+        return {"items": [], "total": total}
+    result = await session.execute(
+        select(License)
+        .where(*filters)
+        .order_by(License.created_at.desc(), License.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
     licenses = result.scalars().all()
 
     items = [
@@ -305,4 +272,4 @@ async def list_licenses(
         for lic in licenses
     ]
 
-    return {"items": items, "total": len(items)}
+    return {"items": items, "total": total}

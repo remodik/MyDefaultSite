@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -36,10 +37,14 @@ class CheckRequest(BaseModel):
         return value.strip()
 
 
-class ActivateResponse(BaseModel):
+class SignedResponse(BaseModel):
+    signature_version: Literal[2]
+    sign: str
+
+
+class ActivateResponse(SignedResponse):
     success: bool
     message: str
-    sign: str
 
 
 class ConfirmRequest(BaseModel):
@@ -62,18 +67,16 @@ class ConfirmRequest(BaseModel):
         return value.strip()
 
 
-class ConfirmResponse(BaseModel):
+class ConfirmResponse(SignedResponse):
     success: bool
     message: str
     offlineToken: str | None = None
     expiresAt: int | None = None
-    sign: str
 
 
-class CheckResponse(BaseModel):
+class CheckResponse(SignedResponse):
     valid: bool
     expires_at: str | None = None
-    sign: str
 
 
 class GenerateKeyResponse(BaseModel):

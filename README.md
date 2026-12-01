@@ -74,7 +74,6 @@
 └── backend/
     ├── server.py           # FastAPI сервер
     ├── database.py         # Модели SQLAlchemy
-    ├── requirements.txt
     ├── .env
     └── scripts/
         ├── create_admin.py
@@ -89,35 +88,33 @@
 Из корня репозитория:
 
 ```bash
-cd backend
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-
-# Для новой базы. Скрипт запросит пароль.
-python scripts/create_admin.py my-admin
-
-python -m uvicorn server:app --host 127.0.0.1 --port 8001
+cp backend/.env.example backend/.env
+# Задайте случайные SECRET_KEY и LICENSE_ADMIN_SECRET. Для локального фронтенда задайте ENV=development.
+uv sync --locked --python 3.12
+uv run --locked alembic upgrade head
+uv run --locked python backend/scripts/create_admin.py my-admin
+uv run --locked uvicorn --app-dir backend server:app --host 127.0.0.1 --port 8001 --forwarded-allow-ips ""
 ```
+
+Схемой управляет Alembic. Для базы с таблицами, созданными предыдущей версией приложения без Alembic, сначала сделайте резервную копию. На копии запустите `uv run --locked alembic -x adopt_legacy=true upgrade head`. Команда сверяет схему перед регистрацией старой ревизии. Если схема совпадает, ей можно обновить рабочую базу. Миграция интерпретирует старые значения времени без часового пояса как UTC.
 
 ### Frontend
 
-Для локальной проверки отдавайте `index.html` и `assets/` статическим сервером с SPA fallback. Например, из корня репозитория:
+Из корня репозитория:
 
 ```bash
-preview_dir=$(mktemp -d)
-cp -R index.html assets "$preview_dir/"
-npx serve "$preview_dir" -l tcp://127.0.0.1:3000 -s
+npm ci --prefix frontend
+npm start --prefix frontend
 ```
 
-Откройте `http://127.0.0.1:3000/vault`. Установка frontend-зависимостей и сборка не требуются.
+Откройте `http://localhost:3000`. Сборка публикует только `dist/index.html` и `dist/assets/`. Чтобы включить Google Sign-In, передайте публичный OAuth Client ID через `GOOGLE_CLIENT_ID` при сборке.
 
 ## Vault
 
 Войдите как администратор и откройте `/vault`. Поиск использует SQLite FTS5. На телефоне список, редактор и связи открываются отдельными вкладками, а граф по умолчанию показывает соседей заметки. Кнопка с ключом открывает токены, ожидающие запросы и журнал Git.
 
 - Markdown-файлы и история Git лежат в `VAULT_DIR` (по умолчанию `backend/data/vault`). Относительные пути считаются от `backend/`. Для коммитов используется Dulwich, поэтому на хосте не нужен исполняемый файл `git`. Неизменившийся текст не создаёт коммит.
-- SQLite хранит индекс, токены и решения по запросам. Сохраняйте **оба** хранилища, каталог vault вместе с `.git` и файл БД. Для пересборки только индекса остановите backend и выполните из `backend/` команду `python scripts/reindex_vault.py --full` с тем же окружением. На старте таблицы создаются существующим `init_models()`, FTS5 и сверка индекса запускаются отдельно. Для установок с Alembic в репозитории есть две ревизии vault.
+- SQLite хранит индекс, токены и решения по запросам. Сохраняйте **оба** хранилища, каталог vault вместе с `.git` и файл БД. Для пересборки только индекса остановите backend и выполните из `backend/` команду `python scripts/reindex_vault.py --full` с тем же окружением. Таблицы и FTS5 создаются миграциями Alembic. На старте выполняется фоновая сверка индекса.
 - Изменения на диске подхватывает watchfiles. При сбое используется опрос каталога. SSE посылает heartbeat каждые 15 секунд. Используйте один процесс uvicorn, чтобы блокировки записи, лимиты и подписки на события обслуживались одним процессом.
 
 ### MCP
@@ -136,10 +133,24 @@ bearer_token_env_var = "VAULT_AGENT_TOKEN"
 
 ### Pterodactyl, Cloudflare Tunnel и Vercel
 
-1. Укажите в лаунчере `SITE_DIR` с путём к этому репозиторию, `SITE_PORT=8001` и `SITE_BIND_HOST=127.0.0.1`. Лаунчер установит `backend/requirements.txt` и запустит `server:app` из `backend/`. Настройте `backend/.env` по примеру. Задайте постоянный случайный `SECRET_KEY`, а для SQLite удалите строку с примером PostgreSQL `DATABASE_URL`, чтобы сохранить текущий `backend/projects.db`. При использовании прежнего опубликованного пароля смените его до выдачи токенов.
+1. Укажите в лаунчере `SITE_DIR` с путём к этому репозиторию, `SITE_PORT=8001` и `SITE_BIND_HOST=127.0.0.1`. Установите зависимости через `uv sync --locked` в корне и выполните `uv run --locked alembic upgrade head` перед запуском. Команда запуска приведена выше. Настройте `backend/.env` по примеру. Задайте постоянный случайный `SECRET_KEY`, а для SQLite удалите строку с примером PostgreSQL `DATABASE_URL`, чтобы сохранить текущий `backend/projects.db`. При использовании прежнего опубликованного пароля смените его до выдачи токенов.
 2. Public Hostname для backend в Cloudflare Tunnel должен указывать на **`http://127.0.0.1:8001`**. Подставьте свой `SITE_PORT`. При использовании `localhost` cloudflared может обратиться к IPv6 `::1` и получить 502. Включайте `VAULT_TRUST_PROXY_HEADER=always` только при доступе к backend исключительно через доверенный Tunnel. Это позволяет учитывать `CF-Connecting-IP` в лимитах входа и MCP.
-3. Оставьте статический frontend на Vercel. `vercel.json` направляет `/vault` в SPA, а `/mcp` в действующий backend `licensing.remod3.ru`. Браузер обращается к backend напрямую, включая SSE. Для другого backend измените `window.APP_CONFIG.API_URL` в `index.html` и адреса rewrites в `vercel.json`. Укажите публичный origin фронтенда в `CORS_ORIGINS` и, для MCP-клиентов, которые отправляют `Origin`, добавьте разрешённые значения в `VAULT_MCP_ORIGINS`. На Cloudflare выключите кеширование `/api/vault/*` и `/mcp`.
-4. Держите `VAULT_DIR` и БД на постоянном томе. Для резервного Docker-запуска примонтируйте каталог в `/app/backend/data`, задайте `VAULT_DIR=/app/backend/data/vault` и `DATABASE_URL=sqlite+aiosqlite:////app/backend/data/projects.db`. Если cloudflared работает на хосте, опубликуйте порт контейнера через `-p 127.0.0.1:8001:8001`. Для существующей установки перенесите файл SQLite на примонтированный том до запуска контейнера.
+3. Оставьте статический frontend на Vercel. `vercel.json` направляет `/vault` в SPA, а `/mcp` в действующий backend `licensing.remod3.ru`. Браузер обращается к backend напрямую, включая SSE. Для другого backend измените `window.APP_CONFIG.API_URL` в `assets/js/config.js` и адреса rewrites в `vercel.json`. Укажите публичный origin фронтенда в `CORS_ORIGINS` и, для MCP-клиентов, которые отправляют `Origin`, добавьте разрешённые значения в `VAULT_MCP_ORIGINS`. На Cloudflare выключите кеширование `/api/vault/*` и `/mcp`.
+4. Держите `VAULT_DIR` и БД на постоянном томе. Для резервного Docker-запуска примонтируйте каталог в `/app/backend/data`, задайте `VAULT_DIR=/app/backend/data/vault` и `DATABASE_URL=sqlite+aiosqlite:////app/backend/data/projects.db`. Если cloudflared работает на хосте, опубликуйте порт контейнера через `-p 127.0.0.1:8001:8000`. Для существующей установки перенесите файл SQLite на примонтированный том до запуска контейнера.
+
+Укажите в `TRUSTED_PROXIES` через запятую IP-адреса или подсети прокси, которые формируют `X-Forwarded-For`. При запуске через Docker или `backend/server.py` этот список применяется и в Uvicorn. При запуске Uvicorn напрямую укажите тот же список через `--forwarded-allow-ips` или `FORWARDED_ALLOW_IPS`. Если cloudflared подключается с адреса `127.0.0.1`, добавьте этот адрес в список.
+
+Скриншоты AutoMute сохраняются в `backend/data/automute_screenshots`. Сохраняйте этот каталог на постоянном томе. Файлы из прежнего `uploads/automute_screenshots` доступны владельцу лога и администратору через защищённый API.
+
+Мод передаёт подпись загрузки скриншота в `X-Automute-Signature`. На время обновления старых клиентов можно включить `AUTOMUTE_ALLOW_LEGACY_QUERY_SIGNATURE=true`. Сервер журналирует использование этого режима.
+
+Подписанные ответы `/api/activate`, `/api/confirm`, `/api/check` и `/api/automute/log` содержат `signature_version: 2`. Мод также указывает это поле в запросе `/api/automute/log`. Поле `sign` содержит HMAC-SHA256 в hex от UTF-8 JSON всех переданных полей, кроме самого `sign`. Объекты сериализуются с ключами в отсортированном порядке, без пробелов-разделителей и без ASCII-экранирования Unicode. Явный `null` участвует в подписи, пропущенные поля отсутствуют.
+
+Офлайн-токен из `/api/confirm` имеет вид `v2.<hex HMAC-SHA256>`. Вход HMAC — строка `license-offline:v2:`, за которой следует канонический JSON в кодировке base64url без завершающего `=`. Поля JSON — `expiresAt` (целое число миллисекунд UTC), `hwid` (без пробельных символов по краям) и `licenseKey` (ключ из запроса в верхнем регистре, без пробельных символов по краям). Для проверки мод хранит эти три значения вместе с токеном. Согласуйте выкладку сервера с обновлением мода и запросите новый токен через `/api/confirm` для действующих лицензий.
+
+Для нескольких воркеров задайте один и тот же `REDIS_URL`, включая номер базы Redis. Через него разделяются лимиты SlowAPI и счётчики аномалий лицензирования. При пустом `REDIS_URL` каждый воркер ведёт свои счётчики, а при запуске в `ENV=production` сервер выводит предупреждение. Настройки `LOGIN_RATE_LIMIT` и `LOGIN_RATE_WINDOW` по-прежнему действуют вместе с минутным и часовым лимитами входа.
+
+Сессия сайта хранится в защищённой cookie. Для браузерного входа используйте HTTPS и один сайт для frontend и API, например `remod3.ru` и `licensing.remod3.ru`. Добавляйте дополнительные разрешённые origins в `CORS_ORIGINS`. Для локальной проверки на `localhost:3000` запустите backend с `ENV=development`.
 
 Локальный прогон из корня репозитория после установки backend-зависимостей:
 
@@ -153,6 +164,8 @@ backend/.venv/bin/python -m pytest -q backend/tests
 ### Авторизация
 - `POST /api/auth/register` - Регистрация
 - `POST /api/auth/login` - Вход
+- `POST /api/auth/google` - Вход через Google
+- `POST /api/auth/logout` - Очистить cookie сессии
 - `GET /api/auth/me` - Текущий пользователь
 - `POST /api/auth/password-reset-request` - Запрос сброса пароля
 - `POST /api/auth/password-reset` - Сброс пароля
@@ -178,7 +191,7 @@ backend/.venv/bin/python -m pytest -q backend/tests
 - `DELETE /api/services/{id}` - Удалить услугу (admin)
 
 ### Чат
-- `WebSocket /api/ws/chat?token={jwt}` - WebSocket чат
+- `WebSocket /api/ws/chat` — чат. Сервер проверяет `Origin` и JWT из cookie до согласования протокола `chat`.
 
 ### Контакты
 - `POST /api/contact` - Отправить сообщение

@@ -1,4 +1,4 @@
-import { API_URL, getToken } from '../api.js';
+import { apiFetch, extractErrorMessage, readApiResponse } from '../api.js';
 
 // Ошибка API vault: кроме текста несёт HTTP-статус и поля из detail
 // (например current_hash при конфликте правок).
@@ -14,24 +14,16 @@ function encodePath(path) {
     return String(path).split('/').map(encodeURIComponent).join('/');
 }
 
-function authHeaders(extra = {}) {
-    const token = getToken();
-    return token ? { ...extra, Authorization: `Bearer ${token}` } : extra;
-}
-
 async function request(endpoint, options = {}) {
-    const headers = authHeaders(options.body ? { 'Content-Type': 'application/json' } : {});
+    const headers = options.body ? { 'Content-Type': 'application/json' } : {};
     let response;
     try {
-        response = await fetch(`${API_URL}${endpoint}`, { ...options, headers });
+        response = await apiFetch(endpoint, { ...options, headers });
     } catch {
         throw new VaultApiError('Сервер недоступен. Проверьте соединение.', 0);
     }
 
     if (response.status === 401) {
-        localStorage.removeItem('auth_token');
-        localStorage.removeItem('user');
-        window.dispatchEvent(new CustomEvent('auth-changed'));
         throw new VaultApiError('Сессия истекла — войдите заново.', 401);
     }
     if (!response.ok) {
@@ -40,10 +32,10 @@ async function request(endpoint, options = {}) {
         if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
             throw new VaultApiError(detail.message || 'Ошибка запроса', response.status, detail);
         }
-        const message = typeof detail === 'string' ? detail : 'Ошибка запроса';
+        const message = extractErrorMessage(body) || 'Ошибка запроса';
         throw new VaultApiError(message, response.status);
     }
-    return response.status === 204 ? null : response.json();
+    return readApiResponse(response);
 }
 
 function query(params) {
@@ -69,7 +61,7 @@ export const vaultApi = {
     graph: (filters) => request(`/api/vault/graph${query(filters)}`),
     localGraph: (path, depth) => request(`/api/vault/graph/local/${encodePath(path)}${query({ depth })}`),
     async events(signal, onEvent) {
-        const res = await fetch(`${API_URL}/api/vault/events`, { headers: authHeaders(), signal });
+        const res = await apiFetch('/api/vault/events', { signal });
         if (!res.ok) throw new VaultApiError('События недоступны', res.status);
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
         let pending = '';
@@ -110,10 +102,8 @@ export const vaultApi = {
         request('/api/vault/render', { method: 'POST', body: JSON.stringify({ content, path: path || null }) })
             .then((r) => r.html),
 
-    // Картинка отдаётся только с заголовком Authorization, поэтому <img src>
-    // на неё поставить нельзя — качаем blob и отдаём object URL.
     async fileUrl(path) {
-        const response = await fetch(`${API_URL}/api/vault/files/${encodePath(path)}`, { headers: authHeaders() });
+        const response = await apiFetch(`/api/vault/files/${encodePath(path)}`);
         if (!response.ok) throw new VaultApiError('Файл недоступен', response.status);
         return URL.createObjectURL(await response.blob());
     },

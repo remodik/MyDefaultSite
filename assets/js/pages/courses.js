@@ -6,6 +6,7 @@ import { showModal, closeModal, confirmModal } from '../components/modal.js';
 import { t } from '../i18n.js';
 
 let courses = [];
+let activeView = null;
 
 function formatPrice(price) {
     const amount = Number(price || 0);
@@ -16,15 +17,16 @@ function formatPrice(price) {
 }
 
 function renderCover(course) {
-    if (course.cover_url) {
+    const coverUrl = resolveApiUrl(course.cover_url);
+    if (coverUrl) {
         return `
             <div class="course-card-cover-frame">
                 <img
-                    src="${escapeHtml(resolveApiUrl(course.cover_url))}"
+                    src="${escapeHtml(coverUrl)}"
                     alt="${escapeHtml(course.title)}"
                     class="course-card-cover-image"
                     referrerpolicy="no-referrer"
-                    onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
+                    data-course-cover
                 >
                 <div class="course-card-cover-fallback hidden">
                     <i class="fas fa-graduation-cap" aria-hidden="true"></i>
@@ -125,11 +127,20 @@ function renderCourses() {
         </div>
     `;
 
+    container.querySelectorAll('[data-course-cover]').forEach((img) => {
+        const showFallback = () => {
+            img.classList.add('hidden');
+            img.parentElement?.querySelector('.course-card-cover-fallback')?.classList.remove('hidden');
+        };
+        img.addEventListener('error', showFallback, { once: true });
+        if (img.complete && img.naturalWidth === 0) showFallback();
+    });
+
     container.querySelectorAll('.course-card').forEach((card) => {
         card.addEventListener('click', () => {
             const id = card.dataset.courseId;
             if (id) {
-                router.navigate(`/courses/${id}`);
+                router.navigate(`/courses/${encodeURIComponent(id)}`);
             }
         });
     });
@@ -139,7 +150,7 @@ function renderCourses() {
             event.stopPropagation();
             const id = button.dataset.courseId;
             if (id) {
-                router.navigate(`/courses/${id}`);
+                router.navigate(`/courses/${encodeURIComponent(id)}`);
             }
         });
     });
@@ -149,7 +160,7 @@ function renderCourses() {
             button.addEventListener('click', (event) => {
                 event.stopPropagation();
                 const id = button.dataset.courseId;
-                const targetCourse = courses.find((item) => item.id === id);
+                const targetCourse = courses.find((item) => String(item.id) === String(id));
                 if (targetCourse) {
                     showCourseModal(targetCourse);
                 }
@@ -168,33 +179,39 @@ function renderCourses() {
     }
 }
 
-async function loadCourses() {
+async function loadCourses(view) {
     const container = document.getElementById('courses-content');
-    if (!container) return;
+    if (!view.isMounted || !container) return;
+    const loadId = ++view.loadId;
 
     container.innerHTML = `
         <div class="v1-loading">${escapeHtml(t('loading'))}</div>
     `;
 
     try {
-        courses = isAdmin() ? await coursesApi.getAllAdmin() : await coursesApi.getAll();
+        const data = isAdmin() ? await coursesApi.getAllAdmin() : await coursesApi.getAll();
+        if (!view.isMounted || loadId !== view.loadId) return;
+        courses = data;
         renderCourses();
     } catch (error) {
-        showToast(error.message || 'Ошибка загрузки курсов', 'error');
+        if (!view.isMounted || loadId !== view.loadId) return;
+        showToast(error?.message || 'Ошибка загрузки курсов', 'error');
         container.innerHTML = `
             <div class="v1-empty">
                 <i class="fas fa-exclamation-triangle v1-empty-icon" style="color:var(--v1-red)" aria-hidden="true"></i>
                 <div class="v1-empty-h">Ошибка загрузки</div>
-                <p>${escapeHtml(error.message || 'Не удалось загрузить список курсов')}</p>
+                <p>${escapeHtml(error?.message || 'Не удалось загрузить список курсов')}</p>
             </div>
         `;
     }
 }
 
 function showCourseModal(course = null) {
+    const view = activeView;
+    if (!view?.isMounted || view.isSaving) return;
     const isEdit = Boolean(course);
 
-    showModal({
+    view.modalId = showModal({
         title: isEdit ? 'Редактировать курс' : 'Новый курс',
         content: `
             <form id="course-form" class="v1-form">
@@ -236,8 +253,8 @@ function showCourseModal(course = null) {
             </form>
         `,
         footer: `
-            <button class="v1-btn" id="cancel-course-btn">Отмена</button>
-            <button class="v1-btn v1-btn-primary" id="save-course-btn">
+            <button class="v1-btn" id="cancel-course-btn" type="button">Отмена</button>
+            <button class="v1-btn v1-btn-primary" id="save-course-btn" type="submit">
                 <i class="fas fa-save"></i>
                 Сохранить
             </button>
@@ -245,69 +262,68 @@ function showCourseModal(course = null) {
         size: 'xl',
     });
 
-    setTimeout(() => {
-        const cancelBtn = document.getElementById('cancel-course-btn');
-        const saveBtn = document.getElementById('save-course-btn');
+    const overlay = document.getElementById(`modal-${view.modalId}`);
+    const form = overlay?.querySelector('#course-form');
+    const saveBtn = overlay?.querySelector('#save-course-btn');
+    overlay?.querySelector('#cancel-course-btn')?.addEventListener('click', closeModal);
+    if (!form || !saveBtn) return;
+    saveBtn.setAttribute('form', form.id);
+    form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        saveCourse(view, form, saveBtn, course?.id ?? null);
+    });
 
-        if (cancelBtn) {
-            cancelBtn.addEventListener('click', closeModal);
-        }
-        if (saveBtn) {
-            saveBtn.addEventListener('click', () => saveCourse(course?.id || null));
-        }
+    const shortInput = form.querySelector('#course-short-description');
+    const counter = form.querySelector('#short-description-counter');
+    if (shortInput && counter) {
+        const updateCounter = () => {
+            counter.textContent = `${shortInput.value.length} / 512`;
+        };
+        shortInput.addEventListener('input', updateCounter);
+        updateCounter();
+    }
 
-        const shortInput = document.getElementById('course-short-description');
-        const counter = document.getElementById('short-description-counter');
-        if (shortInput && counter) {
-            const updateCounter = () => {
-                counter.textContent = `${shortInput.value.length} / 512`;
-            };
-            shortInput.addEventListener('input', updateCounter);
-            updateCounter();
-        }
-
-        const coverInput = document.getElementById('course-cover-url');
-        const previewWrap = document.getElementById('cover-preview-wrap');
-        const previewImg = document.getElementById('cover-preview-img');
-        const previewError = document.getElementById('cover-preview-error');
-        if (coverInput && previewWrap && previewImg && previewError) {
-            const updatePreview = () => {
-                const url = coverInput.value.trim();
-                if (!url) {
-                    previewWrap.classList.add('hidden');
-                    return;
-                }
-                previewWrap.classList.remove('hidden');
-                previewError.classList.add('hidden');
-                previewImg.style.display = '';
-                previewImg.src = resolveApiUrl(url);
-            };
-            previewImg.addEventListener('error', () => {
-                previewImg.style.display = 'none';
-                previewError.classList.remove('hidden');
-            });
-            previewImg.addEventListener('load', () => {
-                previewImg.style.display = '';
-                previewError.classList.add('hidden');
-            });
-            coverInput.addEventListener('input', debounce(updatePreview, 400));
-            updatePreview();
-        }
-    }, 0);
+    const coverInput = form.querySelector('#course-cover-url');
+    const previewWrap = form.querySelector('#cover-preview-wrap');
+    const previewImg = form.querySelector('#cover-preview-img');
+    const previewError = form.querySelector('#cover-preview-error');
+    if (coverInput && previewWrap && previewImg && previewError) {
+        const updatePreview = () => {
+            if (!previewImg.isConnected) return;
+            const url = coverInput.value.trim();
+            const src = resolveApiUrl(url);
+            previewWrap.classList.toggle('hidden', !url);
+            previewError.classList.toggle('hidden', !url || Boolean(src));
+            previewImg.classList.toggle('hidden', !src);
+            if (src) previewImg.src = src;
+            else previewImg.removeAttribute('src');
+        };
+        previewImg.addEventListener('error', () => {
+            if (!previewImg.isConnected || !previewImg.hasAttribute('src')) return;
+            previewImg.classList.add('hidden');
+            previewError.classList.remove('hidden');
+        });
+        previewImg.addEventListener('load', () => {
+            if (!previewImg.isConnected || !previewImg.hasAttribute('src')) return;
+            previewImg.classList.remove('hidden');
+            previewError.classList.add('hidden');
+        });
+        coverInput.addEventListener('input', debounce(updatePreview, 400));
+        updatePreview();
+    }
 }
 
-async function saveCourse(courseId = null) {
-    const saveBtn = document.getElementById('save-course-btn');
-    if (!saveBtn) return;
+async function saveCourse(view, form, saveBtn, courseId) {
+    if (!view.isMounted || view.isSaving || !form.isConnected) return;
 
-    const initialContent = saveBtn.innerHTML;
+    const initialContent = [...saveBtn.childNodes];
 
-    const titleInput = document.getElementById('course-title');
-    const shortDescriptionInput = document.getElementById('course-short-description');
-    const descriptionInput = document.getElementById('course-description');
-    const priceInput = document.getElementById('course-price');
-    const coverInput = document.getElementById('course-cover-url');
-    const publishedInput = document.getElementById('course-is-published');
+    const titleInput = form.querySelector('#course-title');
+    const shortDescriptionInput = form.querySelector('#course-short-description');
+    const descriptionInput = form.querySelector('#course-description');
+    const priceInput = form.querySelector('#course-price');
+    const coverInput = form.querySelector('#course-cover-url');
+    const publishedInput = form.querySelector('#course-is-published');
 
     const title = titleInput?.value.trim() || '';
     if (!title) {
@@ -325,51 +341,64 @@ async function saveCourse(courseId = null) {
         is_published: Boolean(publishedInput?.checked),
     };
 
+    view.isSaving = true;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Сохранение…';
 
     try {
-        if (courseId) {
+        if (courseId !== null) {
             await coursesApi.update(courseId, data);
-            showToast('Курс обновлён', 'success');
         } else {
             await coursesApi.create(data);
-            showToast('Курс создан', 'success');
         }
 
-        closeModal();
-        await loadCourses();
+        if (!view.isMounted) return;
+        showToast(courseId === null ? 'Курс создан' : 'Курс обновлён', 'success');
+        if (form.isConnected) closeModal();
+        await loadCourses(view);
     } catch (error) {
-        showToast(error.message || 'Ошибка сохранения курса', 'error');
+        if (view.isMounted) showToast(error?.message || 'Ошибка сохранения курса', 'error');
     } finally {
-        if (document.getElementById('save-course-btn')) {
+        view.isSaving = false;
+        if (saveBtn.isConnected) {
             saveBtn.disabled = false;
-            saveBtn.innerHTML = initialContent;
+            saveBtn.replaceChildren(...initialContent);
         }
     }
 }
 
-async function deleteCourse(id) {
-    confirmModal('Удалить курс и все его разделы?', async () => {
+function deleteCourse(id) {
+    const view = activeView;
+    if (!view?.isMounted) return;
+    view.modalId = confirmModal('Удалить курс и все его разделы?', async () => {
+        if (!view.isMounted) return;
         try {
             await coursesApi.delete(id);
+            if (!view.isMounted) return;
             showToast('Курс удалён', 'success');
-            await loadCourses();
+            await loadCourses(view);
         } catch (error) {
-            showToast(error.message || 'Ошибка удаления курса', 'error');
+            if (view.isMounted) showToast(error?.message || 'Ошибка удаления курса', 'error');
         }
     });
 }
 
-export async function mount() {
-    await loadCourses();
-
+export function mount() {
+    const view = { isMounted: true, isSaving: false, loadId: 0, modalId: null };
+    activeView = view;
     const addBtn = document.getElementById('add-course-btn');
     if (addBtn) {
         addBtn.addEventListener('click', () => showCourseModal());
     }
+    return loadCourses(view);
 }
 
 export function unmount() {
+    const view = activeView;
+    activeView = null;
+    if (view) {
+        view.isMounted = false;
+        if (document.getElementById(`modal-${view.modalId}`)) closeModal();
+    }
     courses = [];
 }

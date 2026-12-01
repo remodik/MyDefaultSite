@@ -20,11 +20,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 async def reindex(full: bool) -> dict[str, int]:
-    import vault.models  # noqa: F401  (регистрирует таблицы до create_all)
-    from database import engine, init_models
+    from database import engine
     from vault.service import VaultService
 
-    await init_models()
     service = VaultService()
     await service.start()
     stats = await service.reconcile(full=full)

@@ -5,6 +5,8 @@ import { showToast, escapeHtml } from '../utils.js';
 import { t } from '../i18n.js';
 import { renderGoogleButton } from '../google-auth.js';
 
+let disposeGoogleButton;
+
 export function render() {
     return `
         <div class="v1-auth">
@@ -148,8 +150,8 @@ export function mount() {
             errorDiv.classList.add('hidden');
 
             try {
-                const response = await authApi.register(username, password, email);
-                login(response.access_token, response.user);
+                await authApi.register(username, password, email);
+                await login();
                 showToast(t('register_success'), 'success');
                 await router.navigate('/');
             } catch (error) {
@@ -161,7 +163,7 @@ export function mount() {
         });
     }
 
-    renderGoogleButton('google-signin-button', {
+    disposeGoogleButton = renderGoogleButton('google-signin-button', {
         onSuccess: async () => {
             showToast(t('register_success'), 'success');
             await router.navigate('/');
@@ -173,4 +175,7 @@ export function mount() {
     });
 }
 
-export function unmount() {}
+export function unmount() {
+    disposeGoogleButton?.();
+    disposeGoogleButton = undefined;
+}

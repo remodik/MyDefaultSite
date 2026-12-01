@@ -28,46 +28,41 @@ from __future__ import annotations
 
 import io
 import zipfile
-from datetime import datetime
-from pathlib import Path
-from typing import Any
-
+from core.limiter import client_ip as _client_ip
+from core.limiter import limiter
+from core.security import COOKIE_OPTIONS, PORTAL_SESSION_COOKIE
+from core.time import utc_now
+from database import get_session
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from database import get_session
 from licensing import crypto, security, service
-from licensing.deps import PORTAL_TOKEN_TTL_HOURS, create_portal_token, get_current_portal_client
+from licensing.deps import (
+    PORTAL_TOKEN_TTL_HOURS,
+    create_portal_token,
+    get_current_portal_client,
+    require_active_portal_client,
+)
 from licensing.models import LicClient, LicLicense, LicProject, LicProjectFile
+from licensing.paths import normalize_project_path
 from licensing.schemas import (
     PortalLoginRequest,
     PortalPaymentClaim,
     dt_iso,
 )
+from pathlib import Path
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Any
 
 portal_router = APIRouter(prefix="/api/v1/licensing/portal", tags=["licensing-portal"])
 
-limiter = Limiter(key_func=get_remote_address)
-
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-# Only a fully delivered license exposes its sources.
 DOWNLOADABLE_STATUSES = ("unlocked",)
 
 _PAYWALL_MESSAGE = (
     "Исходники станут доступны после того, как владелец подтвердит оплату."
 )
-
-
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
 
 
 # --------------------------------------------------------------------------- #
@@ -77,6 +72,7 @@ def _client_ip(request: Request) -> str:
 @limiter.limit("10/minute")
 async def portal_login(
     request: Request,
+    response: Response,
     body: PortalLoginRequest,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
@@ -106,13 +102,11 @@ async def portal_login(
 
     client = await session.get(LicClient, license_row.client_id)
     if client is None:
-        # Orphaned license (client deleted) — nothing sensible to show.
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный лицензионный ключ"
         )
+    require_active_portal_client(client)
 
-    # Any valid key gets in, including a suspended or revoked one: seeing
-    # *why* their bot stopped working is exactly what a client comes here for.
     await service.log_access(
         session,
         success=True,
@@ -124,12 +118,21 @@ async def portal_login(
     )
     await session.commit()
 
+    response.set_cookie(PORTAL_SESSION_COOKIE, create_portal_token(client.id, client.token_version),
+                        max_age=PORTAL_TOKEN_TTL_HOURS * 3600, **COOKIE_OPTIONS)
     return {
-        "token": create_portal_token(client.id),
         "client_id": client.id,
         "client_name": client.name,
         "expires_in": PORTAL_TOKEN_TTL_HOURS * 3600,
     }
+
+
+@portal_router.post("/logout", status_code=204)
+async def portal_logout(request: Request) -> Response:
+    response = Response(status_code=204)
+    if PORTAL_SESSION_COOKIE in request.cookies:
+        response.delete_cookie(PORTAL_SESSION_COOKIE, **COOKIE_OPTIONS)
+    return response
 
 
 # --------------------------------------------------------------------------- #
@@ -150,19 +153,34 @@ async def _owned_license(
 
 
 def _require_downloadable(lic: LicLicense) -> None:
+    if lic.mode != "local":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Лицензия не разрешает скачивание исходников")
     if lic.status not in DOWNLOADABLE_STATUSES:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_PAYWALL_MESSAGE)
 
 
-async def _portal_license_dict(session: AsyncSession, lic: LicLicense) -> dict[str, Any]:
-    project = await session.get(LicProject, lic.project_id)
-    effective = await service.get_effective_files(session, lic)
+def _portal_license_query():
+    module_count = (
+        select(func.count(LicProjectFile.id))
+        .where(*service.effective_file_filters(LicLicense.id, LicLicense.project_id))
+        .correlate(LicLicense)
+        .scalar_subquery()
+    )
+    return select(LicLicense, LicProject.name, LicProject.slug, module_count).outerjoin(
+        LicProject, LicProject.id == LicLicense.project_id
+    )
+
+
+def _portal_license_dict(
+    lic: LicLicense, project_name: str | None, project_slug: str | None, module_count: int,
+) -> dict[str, Any]:
     return {
         "id": lic.id,
-        "project_name": project.name if project else "—",
-        "project_slug": project.slug if project else "—",
+        "project_name": project_name if project_name is not None else "—",
+        "project_slug": project_slug if project_slug is not None else "—",
         "key_last4": lic.key_last4,
         "status": lic.status,
+        "mode": lic.mode,
         "plan": lic.plan,
         "expires_at": dt_iso(lic.expires_at),
         "created_at": dt_iso(lic.created_at),
@@ -172,8 +190,8 @@ async def _portal_license_dict(session: AsyncSession, lic: LicLicense) -> dict[s
         "payment_instructions": lic.payment_instructions,
         "payment_claimed_at": dt_iso(lic.payment_claimed_at),
         "paid_at": dt_iso(lic.paid_at),
-        "can_download": lic.status in DOWNLOADABLE_STATUSES,
-        "module_count": len(effective),
+        "can_download": lic.mode == "local" and lic.status in DOWNLOADABLE_STATUSES,
+        "module_count": module_count,
     }
 
 
@@ -186,19 +204,17 @@ async def portal_me(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Everything tied to this client: their projects and each one's state."""
-    licenses = (
-        await session.execute(
-            select(LicLicense)
-            .where(LicLicense.client_id == client.id)
-            .order_by(LicLicense.created_at.desc())
-        )
-    ).scalars().all()
+    licenses = await session.execute(
+        _portal_license_query()
+        .where(LicLicense.client_id == client.id)
+        .order_by(LicLicense.created_at.desc())
+    )
 
     return {
         "client_id": client.id,
         "client_name": client.name,
         "contact": client.contact,
-        "licenses": [await _portal_license_dict(session, lic) for lic in licenses],
+        "licenses": [_portal_license_dict(*row) for row in licenses],
     }
 
 
@@ -225,24 +241,23 @@ async def claim_payment(
 
     already_pending = lic.payment_status == "pending"
     lic.payment_status = "pending"
-    lic.payment_claimed_at = datetime.now()
+    lic.payment_claimed_at = utc_now()
+    updated = (await session.execute(_portal_license_query().where(LicLicense.id == lic.id))).one()
+    payload = _portal_license_dict(*updated)
     await session.commit()
 
-    # Only alert on the transition, so a client tapping the button repeatedly
-    # cannot flood the webhook.
     if not already_pending:
-        project = await session.get(LicProject, lic.project_id)
         note = f"\nКомментарий клиента: {body.note}" if body.note else ""
         await security.send_alert(
             f"💰 Клиент сообщил об оплате\n"
             f"Клиент: **{client.name}** (#{client.id})\n"
-            f"Проект: **{project.name if project else '—'}** "
+            f"Проект: **{payload['project_name']}** "
             f"(лицензия #{lic.id}, …{lic.key_last4})\n"
             f"Сумма: **{lic.price_amount} {lic.price_currency}**{note}\n"
             f"Проверьте поступление и подтвердите в админке → Лицензии."
         )
 
-    return await _portal_license_dict(session, lic)
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -282,8 +297,6 @@ async def read_file(
     lic = await _owned_license(session, client, license_id)
     _require_downloadable(lic)
 
-    # Resolve through the *effective* set, so a module disabled for this
-    # license can't be read by asking for its id directly.
     effective = {f.id: f for f in await service.get_effective_files(session, lic)}
     f: LicProjectFile | None = effective.get(file_id)
     if f is None:
@@ -314,10 +327,17 @@ async def download_project(
     if not files:
         raise HTTPException(status_code=404, detail="В проекте нет доступных файлов")
 
+    try:
+        paths = [normalize_project_path(file.relative_path) for file in files]
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="Недопустимый путь файла проекта") from exc
+    if len(set(paths)) != len(paths):
+        raise HTTPException(status_code=409, detail="В проекте есть совпадающие пути файлов")
+
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for f in files:
-            archive.writestr(f.relative_path, crypto.decrypt_at_rest(f.content_enc))
+        for path, file in zip(paths, files, strict=True):
+            archive.writestr(path, crypto.decrypt_at_rest(file.content_enc))
 
     slug = project.slug if project else f"project-{lic.project_id}"
     return Response(

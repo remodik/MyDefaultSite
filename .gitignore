@@ -1,11 +1,16 @@
 *.env
 *.env.*
-/.github
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
+/.aws
 /.vscode
 /.idea
 /.venv
 /frontend/node_modules
 /.claude
+/.codex/
 /backend/__pycache__
 /backend/.mypy_cache
 /backend/.pytest_cache
@@ -14,7 +19,7 @@
 /backend/.env.*
 /backend/licensing/__pycache__
 /licensed_loader/__pycache__
-/dist
+/dist/
 /backend/data
 /backend/projects.db*
 __pycache__/

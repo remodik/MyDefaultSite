@@ -13,13 +13,11 @@ import json
 import os
 import posixpath
 import re
+from core.time import utc_now
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
-
-from sqlalchemy import delete, select, text, or_, func
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
-
+from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 from vault.markdown import IMAGE_EXTENSIONS, ParsedNote
 from vault.models import VaultAlias, VaultAttachment, VaultLink, VaultNote, VaultTag
 from vault.paths import NOTE_SUFFIX, folder_of, is_note, stem_of
@@ -41,18 +39,6 @@ def link_key(target: str) -> str:
 
 def _is_sqlite(bind) -> bool:
     return bind.dialect.name == "sqlite"
-
-
-async def ensure_fts(conn: AsyncConnection) -> bool:
-    """Создаёт FTS5-таблицу. На не-SQLite БД полнотекстового поиска нет —
-    поиск откатывается на совпадение по названию и пути."""
-    if not _is_sqlite(conn):
-        return False
-    await conn.exec_driver_sql(
-        f"CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5("
-        "path UNINDEXED, title, body, tags, tokenize='unicode61 remove_diacritics 2')"
-    )
-    return True
 
 
 # ── запись ───────────────────────────────────────────────────────────────────
@@ -89,7 +75,7 @@ async def upsert_note(
             size=size,
             content_hash=digest,
             frontmatter=json.dumps(parsed.frontmatter, ensure_ascii=False),
-            indexed_at=datetime.now(),
+            indexed_at=utc_now(),
         )
     )
     for link in parsed.links:
