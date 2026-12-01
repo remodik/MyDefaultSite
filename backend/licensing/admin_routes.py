@@ -7,9 +7,13 @@ self-contained admin panel HTML at ``GET /licensing/admin``.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
 from core.time import as_utc, utc_now
 from database import get_session
-from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
 from licensing import crypto
@@ -43,11 +47,8 @@ from licensing.schemas import (
     dt_iso,
 )
 from licensing.security import monitor
-from pathlib import Path
 from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Any
-from uuid import uuid4
 
 admin_router = APIRouter(
     prefix="/api/v1/licensing/admin",

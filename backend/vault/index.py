@@ -13,9 +13,10 @@ import json
 import os
 import posixpath
 import re
-from core.time import utc_now
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from core.time import utc_now
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from vault.markdown import IMAGE_EXTENSIONS, ParsedNote

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import pytest
 import uuid
-from core.security import create_access_token
 from datetime import datetime
+
+import pytest
+from core.security import create_access_token
 from fastapi.testclient import TestClient
 from vault import gitrepo
 

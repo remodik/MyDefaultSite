@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from core.time import UTCDateTime, utc_now
 from dotenv import load_dotenv
 from sqlalchemy import (
     Boolean,
@@ -20,8 +21,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-
-from core.time import UTCDateTime, utc_now
 
 load_dotenv()
 

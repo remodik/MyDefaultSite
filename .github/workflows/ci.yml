@@ -99,5 +99,5 @@ jobs:
             -e LICENSE_ADMIN_SECRET=synthetic-docker-license-admin-key \
             -e VAULT_WATCH=off mydefaultsite:ci
           trap 'docker logs site-ci && docker rm -f site-ci' EXIT
-          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8000/api/health
+          curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 2 -fsS http://127.0.0.1:8000/api/health
           docker exec site-ci alembic current --check-heads

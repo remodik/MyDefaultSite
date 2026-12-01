@@ -11,9 +11,12 @@ project; individual files can be toggled per-license via **module overrides**.
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Literal
+from uuid import uuid4
+
 from core.time import UTCDateTime, utc_now
 from database import Base
-from datetime import datetime
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -26,8 +29,6 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from typing import Literal
-from uuid import uuid4
 
 LICENSE_STATUSES = ("active", "suspended", "revoked", "unlocked")
 LICENSE_PLANS = ("month", "year", "lifetime")

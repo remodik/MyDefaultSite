@@ -12,7 +12,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, BinaryIO
 
-from PIL import Image
 from automute.models import AutoMuteLog, AutoMutePurchase
 from automute.schemas import (
     AdminAutoMutePurchaseResponse,
@@ -39,6 +38,7 @@ from license.utils import (
     sign_response,
     signed_response,
 )
+from PIL import Image
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 

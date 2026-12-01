@@ -13,6 +13,7 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import AsyncIterator
+
 from vault import config
 from vault.service import VaultService, get_service
 

@@ -7,14 +7,13 @@ import jwt
 from core.config import ALLOWED_ORIGINS
 from core.database import ensure_db_connection
 from core.serialization import utc_iso_string as _to_iso
+from database import User, get_session
 from fastapi import Depends, HTTPException, Request, WebSocket, status
 from fastapi.responses import JSONResponse
 from fastapi.security.utils import get_authorization_scheme_param
 from jwt import InvalidTokenError as JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from database import User, get_session
 
 SECRET_KEY = os.getenv("SECRET_KEY")
 if not SECRET_KEY or len(SECRET_KEY) < 32:

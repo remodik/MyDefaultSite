@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
-from typing import Any, Callable
 from vault import agents
 from vault.paths import VaultPathError
 from vault.service import VaultError, dumps, get_service

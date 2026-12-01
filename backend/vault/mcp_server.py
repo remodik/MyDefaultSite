@@ -5,13 +5,14 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from typing import Annotated, Any, Literal
+
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.routing import Route
-from typing import Annotated, Any, Literal
 from vault import agents, config
 from vault.rate import RateLimit, client_ip
 from vault.service import get_service

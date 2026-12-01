@@ -3,10 +3,6 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-
 from admin.routers import router as admin_router
 from auth.routers import router as auth_router
 from automute.routers import attach_routes as attach_automute_routes
@@ -22,6 +18,9 @@ from core.config import (
 from core.limiter import REDIS_URL, configure_rate_limits, trusted_proxy_networks
 from core.security import get_current_admin, protect_web_session
 from courses.routers import router as courses_router
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from license.routers import license_router
 from licensing.admin_routes import admin_router as licensing_admin_router
 from licensing.admin_routes import ui_router as licensing_ui_router

@@ -7,9 +7,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from core.time import UTCDateTime, utc_now
 from database import Base
-from datetime import datetime
 from sqlalchemy import Boolean, Float, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 

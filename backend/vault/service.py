@@ -13,8 +13,9 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from sqlalchemy import func, or_, select
 from typing import Any
+
+from sqlalchemy import func, or_, select
 from vault import config, gitrepo, index
 from vault.events import EventBus
 from vault.markdown import ParsedNote, parse

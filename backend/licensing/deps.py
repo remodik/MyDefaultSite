@@ -19,6 +19,8 @@ import, since ``server`` imports the licensing routers.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import jwt
 from core.security import (
     ALGORITHM,
@@ -29,7 +31,6 @@ from core.security import (
 )
 from core.time import utc_now
 from database import User, get_session
-from datetime import timedelta
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError as JWTError

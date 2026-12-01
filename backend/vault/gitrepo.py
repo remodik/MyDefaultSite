@@ -9,8 +9,9 @@ dulwich — чистый Python: бинарника ``git`` в контейне�
 
 from __future__ import annotations
 
-from dulwich.repo import Repo
 from pathlib import Path
+
+from dulwich.repo import Repo
 
 COMMIT_EMAIL = "vault@localhost"
 

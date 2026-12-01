@@ -28,6 +28,9 @@ from __future__ import annotations
 
 import io
 import zipfile
+from pathlib import Path
+from typing import Any
+
 from core.limiter import client_ip as _client_ip
 from core.limiter import limiter
 from core.security import COOKIE_OPTIONS, PORTAL_SESSION_COOKIE
@@ -49,10 +52,8 @@ from licensing.schemas import (
     PortalPaymentClaim,
     dt_iso,
 )
-from pathlib import Path
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Any
 
 portal_router = APIRouter(prefix="/api/v1/licensing/portal", tags=["licensing-portal"])
 

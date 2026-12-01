@@ -13,6 +13,8 @@ failure bursts) is handled by :mod:`licensing.security`, which can auto-suspend.
 from __future__ import annotations
 
 import json
+from typing import Any
+
 from core.limiter import client_ip as _client_ip
 from core.limiter import limiter
 from core.serialization import utc_iso_string
@@ -40,7 +42,6 @@ from licensing.schemas import (
 )
 from licensing.security import monitor
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Any
 
 client_router = APIRouter(prefix="/api/v1/project", tags=["licensing-client"])
 

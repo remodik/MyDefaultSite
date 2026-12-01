@@ -18,6 +18,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Any
+
 from licensing.executor import (
     EntrypointError,
     ExecutionError,
@@ -26,7 +28,6 @@ from licensing.executor import (
     invoke_project,
 )
 from licensing.models import LicProjectFile
-from typing import Any
 
 
 def _int_env(name: str, default: int) -> int:

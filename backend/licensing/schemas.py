@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from core.serialization import utc_iso_string
 from datetime import datetime
+from typing import Any, Literal
+
+from core.serialization import utc_iso_string
 from licensing.models import LICENSE_PLANS, LICENSE_STATUSES, LicenseMode
 from licensing.paths import normalize_project_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from typing import Any, Literal
 
 
 # --------------------------------------------------------------------------- #
