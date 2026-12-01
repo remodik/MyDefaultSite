@@ -142,11 +142,22 @@ because money and access are different questions: `none` → `unpaid` →
 
 ## Security notes & limitations
 
-- **Mode B runs trusted owner code.** Each call gets a fresh process, a temporary
-  working directory and an explicit environment. On Linux the worker has CPU,
-  address-space, file-size and file-descriptor limits. At the deadline the server
-  terminates the worker, escalates to a kill if necessary, and waits for it to
-  exit. The worker retains the API user's filesystem and network permissions.
+- **Mode B runs trusted owner code.** A site administrator can upload and
+  replace Python sources and choose which licenses allow remote execution. A
+  license holder supplies arguments to exported functions. Treat Python
+  sources and dependencies as part of the backend's trusted code.
+- The worker receives a temporary directory, the Windows system directory when
+  required, and standard input/output descriptors. On Linux it also receives
+  CPU, address-space, file-size, and descriptor limits, and core dumps are
+  disabled. The API terminates the POSIX process group and reaps its direct
+  worker at completion, timeout, or cancellation. On Windows only the direct
+  worker is terminated.
+- The worker runs as the API user, with that user's filesystem, network and
+  process permissions. Processes that detach from its group fall outside the
+  group cleanup. An external code contribution requires operator review before
+  enabling Mode B. Supporting unreviewed sources requires a separate worker
+  identity or container with private mounts and PID namespace, network denied
+  by default, and process and resource quotas for the whole worker.
 - **License keys** are stored as SHA-256 hash + last 4 chars only; the plaintext
   is shown once at creation. The client sends the key on each request, so the
   server can verify (hash compare) and derive the Mode A transport key without

@@ -24,8 +24,10 @@ _WORKER_CODE = """
 import sys
 
 sys.path.insert(0, sys.argv[1])
-from licensing.executor import _worker_main
+from licensing.executor import _apply_linux_limits, _worker_main
 
+if sys.platform == "linux":
+    _apply_linux_limits(int(sys.argv[2]), int(sys.argv[3]) if sys.argv[3] else None)
 _worker_main()
 """
 
@@ -76,22 +78,23 @@ class ProcessExecutor:
         return await self._run_worker(request, timeout)
 
     async def _run_worker(self, request: bytes, timeout: float) -> ExecutionResult:
-        preexec_fn = _linux_limits(timeout, self._memory_mb) if sys.platform == "linux" else None
-
         with tempfile.TemporaryDirectory(prefix="lic-exec-") as cwd, tempfile.TemporaryFile(dir=cwd) as output:
             env = {"TMPDIR": cwd}
-            if os.name == "nt" and "SYSTEMROOT" in os.environ:
-                env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+            if os.name == "nt":
+                env.update(TEMP=cwd, TMP=cwd)
+                if "SYSTEMROOT" in os.environ:
+                    env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
             try:
                 process = await asyncio.create_subprocess_exec(
                     sys.executable, "-I", "-B", "-c", _WORKER_CODE, str(_BACKEND_DIR),
+                    str(math.ceil(timeout) + 1), "" if self._memory_mb is None else str(self._memory_mb),
                     cwd=cwd,
                     env=env,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=output,
                     stderr=asyncio.subprocess.DEVNULL,
+                    close_fds=True,
                     start_new_session=os.name == "posix",
-                    preexec_fn=preexec_fn,
                 )
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ExecutionError("Could not start execution worker", exc) from exc
@@ -124,28 +127,22 @@ class ProcessExecutor:
         raise ExecutionError("Worker returned an unknown result type")
 
 
-def _linux_limits(timeout: float, memory_mb: int | None) -> Callable[[], None]:
+def _apply_linux_limits(cpu_seconds: int, memory_mb: int | None) -> None:
     import resource
 
     requested = [
-        (resource.RLIMIT_CPU, math.ceil(timeout) + 1),
+        (resource.RLIMIT_CPU, cpu_seconds),
         (resource.RLIMIT_FSIZE, _MAX_OUTPUT_BYTES),
         (resource.RLIMIT_NOFILE, 64),
+        (resource.RLIMIT_CORE, 0),
     ]
     if memory_mb is not None:
         requested.append((resource.RLIMIT_AS, memory_mb * 1024 * 1024))
 
-    limits = []
     for kind, limit in requested:
         inherited = [cap for cap in resource.getrlimit(kind) if cap != resource.RLIM_INFINITY]
         limit = min([limit, *inherited])
-        limits.append((kind, (limit, limit)))
-
-    def apply() -> None:
-        for kind, limit in limits:
-            resource.setrlimit(kind, limit)
-
-    return apply
+        resource.setrlimit(kind, (limit, limit))
 
 
 def _signal_worker(process: asyncio.subprocess.Process, *, force: bool) -> None:

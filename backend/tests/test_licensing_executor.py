@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import sys
+import time
 from functools import partial
 from pathlib import Path
 from textwrap import dedent
@@ -86,7 +87,7 @@ def test_executor_kills_and_reaps_worker_on_timeout(monkeypatch):
 
 
 def test_executor_does_not_inherit_server_environment(monkeypatch):
-    names = ("SECRET_KEY", "DATABASE_URL", "LICENSING_MASTER_KEY", "EXAMPLE_PRIVATE_SETTING")
+    names = ("SECRET_KEY", "DATABASE_URL", "LICENSING_MASTER_KEY", "RESEND_API_KEY", "PYTHONPATH", "HOME")
     for name in names:
         monkeypatch.setenv(name, "synthetic-server-setting")
 
@@ -96,7 +97,7 @@ def test_executor_does_not_inherit_server_environment(monkeypatch):
         def run():
             return {
                 name: os.getenv(name)
-                for name in ('SECRET_KEY', 'DATABASE_URL', 'LICENSING_MASTER_KEY', 'EXAMPLE_PRIVATE_SETTING')
+                for name in ('SECRET_KEY', 'DATABASE_URL', 'LICENSING_MASTER_KEY', 'RESEND_API_KEY', 'PYTHONPATH', 'HOME')
             }
     """), timeout=3)
 
@@ -112,13 +113,52 @@ def test_executor_applies_linux_resource_limits():
         def run():
             return {
                 name: resource.getrlimit(getattr(resource, 'RLIMIT_' + name))
-                for name in ('CPU', 'AS', 'FSIZE', 'NOFILE')
+                for name in ('CPU', 'AS', 'FSIZE', 'NOFILE', 'CORE')
             }
     """), timeout=3).value
 
     for name, maximum in {"CPU": 4, "AS": 256 * 1024**2, "FSIZE": 16 * 1024**2, "NOFILE": 64}.items():
         soft, hard = result[name]
         assert 0 < soft <= hard <= maximum
+    assert result["CORE"] == [0, 0]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="inspects Linux process state")
+@pytest.mark.parametrize("wait_for_deadline", [False, True])
+def test_executor_stops_subprocesses_in_worker_group(tmp_path, wait_for_deadline):
+    child_pid_file = tmp_path / "child.pid"
+    call = partial(invoke_project, {"project_entry.py": dedent("""
+        import subprocess
+        import sys
+        import time
+        from pathlib import Path
+
+        __exported__ = ("run",)
+
+        def run(pid_file, wait_for_deadline):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+            Path(pid_file).write_text(str(child.pid))
+            if wait_for_deadline:
+                time.sleep(120)
+            return True
+    """)}, "project_entry", "run", {"pid_file": str(child_pid_file), "wait_for_deadline": wait_for_deadline})
+    if wait_for_deadline:
+        with pytest.raises(ExecutionTimeout):
+            default_executor().run(call, timeout=1.5)
+    else:
+        assert default_executor().run(call, timeout=3).value is True
+
+    proc = Path("/proc") / child_pid_file.read_text() / "stat"
+    for _ in range(100):
+        try:
+            data = proc.read_text()
+        except FileNotFoundError:
+            break
+        if data.rsplit(") ", 1)[1][0] == "Z":
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("worker subprocess is still running")
 
 
 def test_runtime_supports_async_entrypoints_and_project_imports():
