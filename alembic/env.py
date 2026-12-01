@@ -3,7 +3,6 @@
 import asyncio
 
 import sqlalchemy as sa
-from alembic import context
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
@@ -15,9 +14,16 @@ from licensing import models as _licensing_models  # noqa: F401
 from vault import agents as _vault_agents  # noqa: F401
 from vault import models as _vault_models  # noqa: F401
 
+from alembic import context
+
 # SQLite FTS5 maintains its own shadow tables.
 FTS_TABLES = frozenset(f"vault_fts{suffix}" for suffix in ("", "_data", "_idx", "_content", "_docsize", "_config"))
 LEGACY_HEAD = "c9d0e1f2a3b4"
+MASTER_HEAD = "a7b8c9d0e1f2"
+
+
+def is_vault_table(name):
+    return name == "api_tokens" or name.startswith("vault_")
 
 
 def include_name(name, type_, parent_names):
@@ -30,32 +36,40 @@ def compare_legacy_type(_context, _reflected, _model, reflected_type, model_type
     return None
 
 
-def include_legacy_object(obj, name, type_, reflected, compare_to):
-    # These columns are introduced after the legacy schema was shipped.
-    return not (
-        type_ == "column"
-        and not reflected
-        and compare_to is None
-        and (obj.table.name, name) in {
+def include_legacy_object(has_vault, obj, name, type_, reflected, compare_to):
+    if reflected or compare_to is not None:
+        return True
+    if type_ == "table":
+        return name != "revoked_sessions" and (has_vault or not is_vault_table(name))
+    if type_ == "column":
+        return (obj.table.name, name) not in {
             ("lic_clients", "is_active"),
             ("lic_clients", "token_version"),
             ("lic_licenses", "mode"),
+            ("users", "auth_version"),
         }
-    )
+    return type_ != "index" or name != "ix_password_resets_code"
 
 
 def adopt_legacy_schema(connection):
+    has_vault = any(is_vault_table(name) for name in sa.inspect(connection).get_table_names())
+    target = LEGACY_HEAD if has_vault else MASTER_HEAD
     legacy = MigrationContext.configure(connection, opts={
         "include_name": include_name,
-        "include_object": include_legacy_object,
+        "include_object": lambda *args: include_legacy_object(has_vault, *args),
         "compare_type": compare_legacy_type,
     })
-    if legacy.get_current_heads():
+    scripts = ScriptDirectory.from_config(context.config)
+    heads = legacy.get_current_heads()
+    if heads == (target,):
         return
+    older_revisions = {rev.revision for rev in scripts.walk_revisions("base", target)}
+    if len(heads) > 1 or any(head not in older_revisions for head in heads):
+        raise RuntimeError(f"Cannot adopt database at Alembic revisions {heads} as {target}")
     differences = compare_metadata(legacy, Base.metadata)
     if differences:
-        raise RuntimeError(f"Unversioned database does not match the legacy site schema: {differences}")
-    legacy.stamp(ScriptDirectory.from_config(context.config), LEGACY_HEAD)
+        raise RuntimeError(f"Database does not match the legacy site schema at {target}: {differences}")
+    legacy.stamp(scripts, target)
 
 
 def migrate(connection):
@@ -73,7 +87,10 @@ def migrate(connection):
 
 async def run():
     try:
-        async with engine.connect() as connection:
+        async with engine.begin() as connection:
+            if connection.dialect.name == "sqlite":
+                # The sqlite3 driver's legacy transaction mode auto-commits DDL outside BEGIN.
+                await connection.exec_driver_sql("BEGIN")
             await connection.run_sync(migrate)
     finally:
         await engine.dispose()

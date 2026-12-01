@@ -1,7 +1,10 @@
 """Store UTC timestamps and reconcile constraints from the original schema."""
 
+from zoneinfo import ZoneInfo
+
 import sqlalchemy as sa
-from alembic import op
+
+from alembic import context, op
 
 revision = "d0e1f2a3b4c5"
 down_revision = "c9d0e1f2a3b4"
@@ -57,6 +60,11 @@ LICENSE_USER_FK = "fk_licenses_user_id_users"
 def upgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    source_zone = context.get_x_argument(as_dictionary=True).get("legacy_timezone", "UTC")
+    if bind.dialect.name == "sqlite" and source_zone != "UTC":
+        raise RuntimeError("Normalize legacy SQLite timestamps to UTC before migration")
+    ZoneInfo(source_zone)
+    _validate_data(bind)
     for table, column, constraint in UNIQUE_CONSTRAINTS:
         if not any(
             row["column_names"] == [column]
@@ -75,7 +83,7 @@ def upgrade() -> None:
             )
 
     if bind.dialect.name == "postgresql":
-        _set_timezone(True)
+        _set_timezone(inspector, enabled=True, source_zone=source_zone)
     elif bind.dialect.name == "sqlite":
         # A legacy database initialized by the application may lack this index.
         op.execute(
@@ -83,13 +91,11 @@ def upgrade() -> None:
             "path UNINDEXED, title, body, tags, tokenize='unicode61 remove_diacritics 2')"
         )
 
-
-
 def downgrade() -> None:
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if bind.dialect.name == "postgresql":
-        _set_timezone(False)
+        _set_timezone(inspector, enabled=False)
 
     if any(
         row["name"] == LICENSE_USER_FK for row in inspector.get_foreign_keys("licenses")
@@ -104,13 +110,33 @@ def downgrade() -> None:
                 batch.drop_constraint(constraint, type_="unique")
 
 
-def _set_timezone(enabled: bool) -> None:
+def _validate_data(bind) -> None:
+    for table_name, column_name, _ in UNIQUE_CONSTRAINTS:
+        table = sa.table(table_name, sa.column(column_name))
+        value = table.c[column_name]
+        duplicates = sa.select(sa.literal(1)).select_from(table).where(value.is_not(None)).group_by(value)
+        duplicates = duplicates.having(sa.func.count() > 1).limit(1)
+        if bind.scalar(duplicates) is not None:
+            raise RuntimeError(f"Resolve duplicate values in {table_name}.{column_name} before migration")
+    licenses = sa.table("licenses", sa.column("user_id"))
+    users = sa.table("users", sa.column("id"))
+    orphan = sa.select(sa.literal(1)).select_from(licenses).where(
+        licenses.c.user_id.is_not(None), ~sa.exists().where(users.c.id == licenses.c.user_id),
+    )
+    if bind.scalar(orphan.limit(1)) is not None:
+        raise RuntimeError("Resolve licenses.user_id references to missing users before migration")
+
+
+def _set_timezone(inspector, *, enabled: bool, source_zone: str = "UTC") -> None:
+    dialect = op.get_bind().dialect
+    quote = dialect.identifier_preparer.quote
+    zone = sa.literal(source_zone).compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    timestamp_type = "TIMESTAMP WITH TIME ZONE" if enabled else "TIMESTAMP WITHOUT TIME ZONE"
     for table, columns in TIMESTAMPS.items():
-        for column in columns:
-            op.alter_column(
-                table,
-                column,
-                existing_type=sa.DateTime(timezone=not enabled),
-                type_=sa.DateTime(timezone=enabled),
-                postgresql_using=f"{column} AT TIME ZONE 'UTC'",
-            )
+        existing = {column["name"]: column["type"] for column in inspector.get_columns(table)}
+        alterations = [
+            f"ALTER COLUMN {quote(column)} TYPE {timestamp_type} USING {quote(column)} AT TIME ZONE {zone}"
+            for column in columns if existing[column].timezone != enabled
+        ]
+        if alterations:
+            op.execute(f"ALTER TABLE {quote(table)} " + ", ".join(alterations))

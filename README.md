@@ -96,7 +96,34 @@ uv run --locked python backend/scripts/create_admin.py my-admin
 uv run --locked uvicorn --app-dir backend server:app --host 127.0.0.1 --port 8001 --forwarded-allow-ips ""
 ```
 
-Схемой управляет Alembic. Для базы с таблицами, созданными предыдущей версией приложения без Alembic, сначала сделайте резервную копию. На копии запустите `uv run --locked alembic -x adopt_legacy=true upgrade head`. Команда сверяет схему перед регистрацией старой ревизии. Если схема совпадает, ей можно обновить рабочую базу. Миграция интерпретирует старые значения времени без часового пояса как UTC.
+Схемой управляет Alembic. Выполняйте миграцию один раз за выпуск, перед запуском реплик. Docker запускает только приложение. Для существующих установок сначала пройдите проверку на копии и запланируйте окно обслуживания.
+
+#### Проверка обновления и откат
+
+1. Остановите записывающие процессы. Для PostgreSQL сделайте `pg_dump --format=custom --file=site-before.dump` с параметрами подключения вашей установки и восстановите копию через `pg_restore --exit-on-error --dbname=<test-db> site-before.dump`. Для SQLite используйте `sqlite3 -readonly <db-file> ".backup 'site-before.db'"`. Сделайте согласованные копии `VAULT_DIR` вместе с `.git`, постоянного каталога данных и загрузок. Храните резервные копии как секреты.
+2. На копии определите текущую ревизию с помощью `uv run --locked alembic current`. В PostgreSQL диагностические запросы выполняйте внутри `BEGIN READ ONLY` / `ROLLBACK`, в SQLite откройте файл с `sqlite3 -readonly`. Для базы со схемой до `d0e1f2a3b4c5` выполните запросы ниже. Запрос к `licenses.user_id` применим начиная с `b2c3d4e5f6a7`, запросы к `lic_*` — после добавления этих таблиц. Каждую найденную связь или группу дублей разбирайте на копии с владельцем данных.
+
+   ```sql
+   SELECT count(*) FROM (SELECT key FROM licenses GROUP BY key HAVING count(*) > 1) AS duplicates;
+   SELECT count(*) FROM (SELECT slug FROM lic_projects GROUP BY slug HAVING count(*) > 1) AS duplicates;
+   SELECT count(*) FROM (SELECT key_hash FROM lic_licenses GROUP BY key_hash HAVING count(*) > 1) AS duplicates;
+   SELECT count(*) FROM licenses l LEFT JOIN users u ON u.id = l.user_id
+   WHERE l.user_id IS NOT NULL AND u.id IS NULL;
+   ```
+
+   В SQLite также запустите `PRAGMA integrity_check;` и `PRAGMA foreign_key_check;`. В PostgreSQL следующий запрос показывает размеры таблиц со старыми timestamp-колонками. Преобразование типов берёт `ACCESS EXCLUSIVE`, может переписать таблицу и её индексы и удерживает блокировки до конца транзакции. Замерьте длительность и расход диска на копии. Для ожидания блокировок добавьте к DSN миграции параметр `lock_timeout=5s`.
+
+   ```sql
+   SELECT DISTINCT table_name,
+          pg_size_pretty(pg_total_relation_size((quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass)) AS size
+   FROM information_schema.columns
+   WHERE table_schema = current_schema() AND data_type = 'timestamp without time zone'
+   ORDER BY table_name;
+   ```
+
+3. Сверьте часовой пояс старого процесса с журналами и несколькими известными датами активаций, платежей и сообщений. Старый код писал как локальные значения, так и UTC. Миграция считает старые значения UTC. Для PostgreSQL с единым другим исходным поясом добавьте `-x legacy_timezone=Europe/Moscow` перед `upgrade`. При смешанных поясах сначала определите затронутые записи и приведите их к UTC на копии. Для SQLite значения без смещения должны быть в UTC до обновления.
+4. Для штатно версионированной базы запустите `uv run --locked alembic upgrade head`. Для схемы, созданной прежним backend без полной цепочки Alembic, используйте `uv run --locked alembic -x adopt_legacy=true upgrade head` после проверки копии. Alembic сверяет схему перед принятием ревизии. Проверьте `alembic current --check-heads`, `alembic check`, количество ключевых записей и вход, скачивание, историю Vault и сроки лицензий в тестовом окружении. Для Docker используйте один контейнер выпуска на томе приложения: `docker run --rm -v site-state:/app/backend/data <image> alembic upgrade head`. При PostgreSQL передайте ему тот же секрет подключения, что и приложению.
+5. При сбое оставьте запись остановленной и проверьте состояние ревизии. Для отката восстановите резервную копию в отдельное хранилище, переключите прежнюю версию приложения на восстановленные БД и файлы и проверьте её перед открытием трафика. Учтите записи после момента резервного копирования. Откат включает смену `SECRET_KEY`, если прежний backend не учитывает отозванные сессии. Старый код не читает хеши ссылок сброса пароля. После отката выпускайте свежие ссылки по запросу.
 
 ### Frontend
 

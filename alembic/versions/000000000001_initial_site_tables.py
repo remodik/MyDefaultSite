@@ -1,12 +1,28 @@
 """Record the base tables that predate the first licensing migration."""
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision = "000000000001"
 down_revision = None
 branch_labels = None
 depends_on = None
+
+
+def ensure_legacy_base() -> None:
+    # The original first revision created only the licensing tables.
+    tables = set(sa.inspect(op.get_bind()).get_table_names())
+    if "users" in tables:
+        return
+    core = {
+        "courses", "services", "works", "admin_reset_requests", "chat_messages", "conversations",
+        "course_parts", "password_resets", "projects", "user_profiles", "conversation_reads",
+        "direct_messages", "files", "purchases",
+    }
+    if tables & core:
+        raise RuntimeError("The legacy site schema is incomplete. Restore and verify a full database backup.")
+    upgrade()
 
 
 def upgrade() -> None:

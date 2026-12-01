@@ -22,4 +22,4 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 USER appuser
 EXPOSE 8000
-CMD ["sh", "-c", "alembic upgrade head && PORT=\"${PORT:-8000}\" exec python -m server"]
+CMD ["sh", "-c", "alembic current --check-heads && exec python -m server"]
