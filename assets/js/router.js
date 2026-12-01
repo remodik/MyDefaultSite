@@ -1,8 +1,13 @@
+import { isAdmin, isAuthenticated } from './auth.js';
+import { t } from './i18n.js';
+
 class Router {
     constructor() {
         this.routes = [];
         this.currentPage = null;
         this.notFoundHandler = null;
+        this.navigationId = 0;
+        this.sessionReady = null;
     }
     
     addRoute(path, handler, options = {}) {
@@ -25,22 +30,24 @@ class Router {
         for (const route of this.routes) {
             const match = path.match(route.regex);
             if (match) {
-                return {
-                    route,
-                    params: match.groups || {},
-                };
+                try {
+                    const params = Object.fromEntries(
+                        Object.entries(match.groups || {}).map(([key, value]) => [key, decodeURIComponent(value)]),
+                    );
+                    return { route, params };
+                } catch (error) {
+                    if (!(error instanceof URIError)) throw error;
+                    return null;
+                }
             }
         }
         return null;
     }
     
     async navigate(path, replace = false) {
-        if (this.currentPage?.unmount) {
-            this.currentPage.unmount();
-        }
-
+        const navId = ++this.navigationId;
         const url = new URL(path, window.location.origin);
-        const fullPath = url.pathname + url.search;
+        const fullPath = url.pathname + url.search + url.hash;
 
         if (replace) {
             history.replaceState({ path: fullPath }, '', fullPath);
@@ -49,54 +56,44 @@ class Router {
         }
 
         const routePath = url.pathname;
-        const match = this.matchRoute(routePath);
+        const { route, params } = this.matchRoute(routePath) || {};
+        const previousPage = this.currentPage;
+        this.currentPage = null;
+        previousPage?.unmount?.();
+        if (navId !== this.navigationId) return;
 
-        if (match) {
-            const { route, params } = match;
-
-            if (route.requireAuth) {
-                const token = localStorage.getItem('auth_token');
-                if (!token) {
-                    await this.navigate('/login', true);
-                    return;
-                }
-            }
-
-            if (route.requireAdmin) {
-                const userStr = localStorage.getItem('user');
-                const user = userStr ? JSON.parse(userStr) : null;
-                if (user?.role !== 'admin') {
-                    await this.navigate('/', true);
-                    return;
-                }
-            }
-
-            const app = document.getElementById('app');
+        const app = document.getElementById('app');
+        if (this.sessionReady && (route?.requireAuth || route?.requireAdmin || route?.waitForSession)) {
             if (app) {
-                app.innerHTML = route.handler.render(params);
-                if (route.handler.mount) {
-                    route.handler.mount(params);
-                }
-                this.currentPage = route.handler;
+                const status = document.createElement('div');
+                status.className = 'v1-loading';
+                status.setAttribute('role', 'status');
+                status.textContent = t('loading');
+                app.replaceChildren(status);
             }
-        } else if (this.notFoundHandler) {
-            const app = document.getElementById('app');
-            if (app) {
-                app.innerHTML = this.notFoundHandler.render();
-                if (this.notFoundHandler.mount) {
-                    this.notFoundHandler.mount();
-                }
-                this.currentPage = this.notFoundHandler;
-            }
+            await this.sessionReady;
         }
+        if (navId !== this.navigationId) return;
+        if (route?.requireAuth && !isAuthenticated()) return this.navigate('/login', true);
+        if (route?.requireAdmin && !isAdmin()) return this.navigate('/', true);
 
+        const page = route?.handler || this.notFoundHandler;
+        if (app && page) {
+            const result = page.render(params);
+            const html = typeof result?.then === 'function' ? await result : result;
+            if (navId !== this.navigationId) return;
+            app.innerHTML = html;
+            this.currentPage = page;
+        }
         window.dispatchEvent(new CustomEvent('route-changed', { detail: { path: routePath } }));
+        if (app && page && navId === this.navigationId) await page.mount?.(params);
     }
 
-    init() {
-        window.addEventListener('popstate', (event) => {
-            const path = event.state?.path || (window.location.pathname + window.location.search);
-            this.navigate(path, true);
+    init(sessionReady) {
+        this.sessionReady = sessionReady?.finally(() => { this.sessionReady = null; });
+        const currentPath = () => window.location.pathname + window.location.search + window.location.hash;
+        window.addEventListener('popstate', () => {
+            this.navigate(currentPath(), true);
         });
 
         document.addEventListener('click', (event) => {
@@ -110,8 +107,7 @@ class Router {
             }
         });
 
-        const path = (window.location.pathname + window.location.search) || '/';
-        this.navigate(path, true);
+        this.navigate(currentPath(), true);
     }
 }
 

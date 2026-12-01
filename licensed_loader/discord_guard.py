@@ -22,11 +22,18 @@ from __future__ import annotations
 import inspect
 import logging
 import sys
-from typing import Any, Callable
+from functools import partial
+from typing import Any, Callable, Iterator
+from weakref import WeakKeyDictionary, ref
 
 log = logging.getLogger("licensed_loader")
 
-__all__ = ["attach"]
+__all__ = ["attach", "uninstall"]
+
+_OWNER_ATTR = "__licensed_loader_owner__"
+_PATCH_ATTR = "__licensed_loader_patch__"
+_MISSING = object()
+_attached = WeakKeyDictionary()
 
 
 async def _maybe_await(value: Any) -> Any:
@@ -35,22 +42,32 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
-def _command_module(target: Any) -> str | None:
-    """Определить модуль, из которого пришла команда (ctx или interaction)."""
-    cmd = (
-        getattr(target, "command", None)
-        or getattr(target, "application_command", None)
-        or target  # на случай, если передали саму команду
-    )
-    for attr in ("callback", "_callback", "func"):
-        cb = getattr(cmd, attr, None)
-        module = getattr(cb, "__module__", None)
-        if module:
-            return module
-    cog = getattr(cmd, "cog", None)
-    if cog is not None:
-        return type(cog).__module__
-    return None
+def _component_owner(obj: Any) -> str | None:
+    owner = getattr(obj, _OWNER_ATTR, None)
+    if owner is None:
+        owner = getattr(getattr(obj, "custom_id", None), _OWNER_ATTR, None)
+    return owner
+
+
+def _owner_modules(obj: Any) -> Iterator[str]:
+    seen = set()
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        for module in (_component_owner(obj), getattr(obj, "__module__", type(obj).__module__)):
+            if isinstance(module, str):
+                yield module
+        if isinstance(obj, partial):
+            obj = obj.func
+        else:
+            wrapped = getattr(obj, "__wrapped__", None)
+            if wrapped is None and callable(obj) and inspect.getattr_static(obj, "callback", None) is not None:
+                wrapped = obj.callback
+            obj = wrapped
+
+
+def _command_objects(target: Any) -> tuple[Any, ...]:
+    cmd = getattr(target, "command", None) or getattr(target, "application_command", None) or target
+    return tuple(getattr(cmd, attr, None) for attr in ("callback", "_callback", "func", "cog"))
 
 
 async def _reply(target: Any, message: str) -> None:
@@ -88,79 +105,223 @@ def _discord_lib(bot: Any) -> Any | None:
     return None
 
 
-def _patch_components(
-    bot: Any,
-    project: Any,
-    deny: Callable[[Any, str], Any],
-    stale_after: float,
-) -> list[str]:
-    """Перехватить кнопки/селекты/модалки.
+class _Patch:
+    def __init__(self, target: Any, name: str, original: Any, wrap: Callable) -> None:
+        self.target = target
+        self.name = name
+        self.saved = vars(target).get(name, _MISSING)
+        self.guards: list[_Guard] = []
+        self.wrapper = wrap(original, self.guards)
+        setattr(self.wrapper, _PATCH_ATTR, self)
+        setattr(target, name, self.wrapper)
 
-    Команды и компоненты идут разными путями: у компонента callback вызывает
-    сама View, минуя проверки команд. Поэтому оборачиваем диспетчер View/Modal.
-    Патч глобальный (на классе библиотеки), но срабатывает только для модулей
-    этого проекта — чужие компоненты идут дальше без изменений.
-    """
-    lib = _discord_lib(bot)
-    ui = getattr(lib, "ui", None) if lib is not None else None
-    if ui is None:
-        log.debug("licensed_loader: discord.ui не найден — компоненты не защищены")
-        return []
+    def remove(self, guard: _Guard) -> None:
+        self.guards.remove(guard)
+        if self.guards or getattr(self.target, self.name, None) is not self.wrapper:
+            return
+        if self.saved is _MISSING:
+            delattr(self.target, self.name)
+        else:
+            setattr(self.target, self.name, self.saved)
 
-    installed: list[str] = []
-    marker = "__licensed_guard_patched__"
 
-    def owner_module(*objects: Any) -> str | None:
-        """Модуль проекта, которому принадлежит компонент (если принадлежит)."""
-        for obj in objects:
-            if obj is None:
-                continue
-            module = getattr(obj, "__module__", None) or getattr(type(obj), "__module__", None)
-            if project.owns_module(module):
-                return module
+class _Guard:
+    def __init__(self, bot: Any, project: Any, message: str | None, stale_after: float, on_denied: Callable | None):
+        self.bot = bot
+        self.project = ref(project, self.uninstall)
+        self.message = message
+        self.stale_after = stale_after
+        self.on_denied = on_denied
+        self.hooks: list[str] = []
+        self.patches: list[_Patch] = []
+        self.cleanup: list[Callable] = []
+        self.active = True
+
+    def owns(self, module: str) -> bool:
+        project = self.project()
+        return self.active and project is not None and project.owns_module(module)
+
+    async def command_allowed(self, target: Any) -> bool:
+        return await self.allowed(target, _command_objects(target))
+
+    async def allowed(self, target: Any, objects: tuple[Any, ...]) -> bool:
+        project = self.project()
+        if not self.active or project is None:
+            return True
+
+        modules = dict.fromkeys(
+            module for obj in objects for module in _owner_modules(obj) if project.owns_module(module)
+        )
+        if not modules:
+            return True
+        owner = next(iter(modules))
+        try:
+            await project.ensure_fresh(self.stale_after)
+            for module in modules:
+                if not project.module_allowed(module):
+                    owner = module
+                    break
+            else:
+                return self.active
+        except Exception:
+            log.exception("licensed_loader: ошибка проверки лицензии модуля %s", owner)
+
+        try:
+            if self.on_denied is not None:
+                await _maybe_await(self.on_denied(target, owner))
+            else:
+                message = self.message or getattr(project, "denial_message", "Модуль недоступен.")
+                await _reply(target, message)
+        except Exception:
+            log.exception("licensed_loader: ошибка уведомления об отказе для модуля %s", owner)
+        log.info("licensed_loader: доступ к модулю %s заблокирован", owner)
+        return False
+
+    def patch(self, target: Any, name: str, wrap: Callable) -> None:
+        original = getattr(target, name, None)
+        patch = getattr(original, _PATCH_ATTR, None)
+        if patch is None or patch.target is not target or patch.name != name:
+            patch = _Patch(target, name, original, wrap)
+        patch.guards.append(self)
+        self.patches.append(patch)
+
+    def register_check(self, add_name: str, remove_name: str, hook: str, **kwargs: bool) -> None:
+        add_check = getattr(self.bot, add_name, None)
+        if not callable(add_check):
+            return
+        check = self.command_allowed
+        try:
+            add_check(check, **kwargs)
+        except Exception:
+            log.exception("licensed_loader: не удалось добавить проверку через %s", add_name)
+            return
+        self.hooks.append(hook)
+        remove_check = getattr(self.bot, remove_name, None)
+        if callable(remove_check):
+            self.cleanup.append(partial(remove_check, check, **kwargs))
+
+    def uninstall(self, _project_ref=None) -> None:
+        self.active = False
+        for undo in self.cleanup:
+            try:
+                undo()
+            except Exception:
+                log.exception("licensed_loader: не удалось удалить проверку Discord")
+        self.cleanup.clear()
+        for patch in reversed(self.patches):
+            patch.remove(self)
+        self.patches.clear()
+        self.bot = None
+        self.on_denied = None
+
+
+async def _components_allowed(guards: list[_Guard], interaction: Any, *objects: Any) -> bool:
+    client = getattr(interaction, "client", None) or getattr(interaction, "bot", None)
+    for guard in tuple(guards):
+        if client is None or client is guard.bot:
+            if not await guard.allowed(interaction, objects):
+                return False
+    return True
+
+
+class _OwnedCustomID(str):
+    """Keep slotted disnake modals' owner metadata with the unchanged wire ID."""
+
+
+def _set_owner(component: Any, owner: str) -> None:
+    try:
+        setattr(component, _OWNER_ATTR, owner)
+    except AttributeError:
+        custom_id = _OwnedCustomID(component.custom_id)
+        setattr(custom_id, _OWNER_ATTR, owner)
+        component.custom_id = custom_id
+
+
+def _component_init(original, guards):
+    def init(component, *args, **kwargs):
+        original(component, *args, **kwargs)
+        if _component_owner(component) is not None:
+            return
+        frame = sys._getframe(1)
+        while frame is not None:
+            module = frame.f_globals.get("__name__")
+            if module and any(guard.owns(module) for guard in guards):
+                _set_owner(component, module)
+                break
+            frame = frame.f_back
+    return init
+
+
+def _view_dispatch(original, guards):
+    async def dispatch(view, item, interaction, *args, **kwargs):
+        if await _components_allowed(guards, interaction, view, item, getattr(item, "callback", None)):
+            return await original(view, item, interaction, *args, **kwargs)
         return None
+    return dispatch
 
-    async def blocked(module: str, interaction: Any) -> bool:
-        await project.ensure_fresh(stale_after)
-        if project.module_allowed(module):
+
+async def _modal_allowed(guards: list[_Guard], modal: Any, interaction: Any) -> bool:
+    return await _components_allowed(
+        guards, interaction, modal, getattr(modal, "callback", None), getattr(modal, "on_submit", None)
+    )
+
+
+def _modal_dispatch(original, guards):
+    async def dispatch(modal, interaction, *args, **kwargs):
+        if await _modal_allowed(guards, modal, interaction):
+            return await original(modal, interaction, *args, **kwargs)
+        stop = getattr(modal, "stop", None) or getattr(modal, "_stop_listening", None)
+        if callable(stop):
+            stop()
+        return None
+    return dispatch
+
+
+def _modal_store_dispatch(original, guards):
+    async def dispatch(store, user_id, custom_id, interaction, *args, **kwargs):
+        modal = store._modals.get((user_id, custom_id))
+        if modal is not None and not await _modal_allowed(guards, modal, interaction):
+            if store._modals.get((user_id, custom_id)) is modal:
+                store.remove_modal(modal, user_id)
+            return None
+        return await original(store, user_id, custom_id, interaction, *args, **kwargs)
+    return dispatch
+
+
+def _patch_components(guard: _Guard) -> None:
+    lib = _discord_lib(guard.bot)
+    if lib is None:
+        return
+    ui = lib.ui
+    view = getattr(ui, "View", None)
+    if callable(getattr(view, "_scheduled_task", None)):
+        guard.patch(view, "__init__", _component_init)
+        guard.patch(view, "_scheduled_task", _view_dispatch)
+        guard.hooks.append("components")
+
+    modal = getattr(ui, "Modal", None)
+    if callable(getattr(modal, "_scheduled_task", None)):
+        guard.patch(modal, "__init__", _component_init)
+        guard.patch(modal, "_scheduled_task", _modal_dispatch)
+        guard.hooks.append("modals")
+    elif modal is not None:
+        modal_module = sys.modules.get(modal.__module__)
+        store = getattr(modal_module, "ModalStore", None)
+        if callable(getattr(store, "dispatch", None)):
+            guard.patch(modal, "__init__", _component_init)
+            guard.patch(store, "dispatch", _modal_store_dispatch)
+            guard.hooks.append("modals")
+
+
+def _tree_check(original, guards):
+    async def check(interaction):
+        if original is not None and await _maybe_await(original(interaction)) is False:
             return False
-        await _maybe_await(deny(interaction, module))
-        log.info("licensed_loader: компонент модуля %s заблокирован", module)
+        for guard in tuple(guards):
+            if not await guard.command_allowed(interaction):
+                return False
         return True
-
-    # --- View: кнопки, селекты ------------------------------------------- #
-    View = getattr(ui, "View", None)
-    dispatch = getattr(View, "_scheduled_task", None) if View is not None else None
-    if callable(dispatch):
-        patched_by = getattr(dispatch, marker, set())
-        if id(project) not in patched_by:
-            async def view_dispatch(self, item, interaction, *args, _orig=dispatch, **kwargs):
-                module = owner_module(self, getattr(item, "callback", None), item)
-                if module and await blocked(module, interaction):
-                    return
-                return await _orig(self, item, interaction, *args, **kwargs)
-
-            setattr(view_dispatch, marker, patched_by | {id(project)})
-            View._scheduled_task = view_dispatch
-            installed.append("components")
-
-    # --- Modal: отправка формы -------------------------------------------- #
-    Modal = getattr(ui, "Modal", None)
-    modal_dispatch = getattr(Modal, "_scheduled_task", None) if Modal is not None else None
-    if callable(modal_dispatch):
-        patched_by = getattr(modal_dispatch, marker, set())
-        if id(project) not in patched_by:
-            async def modal_dispatch_patched(self, interaction, *args, _orig=modal_dispatch, **kwargs):
-                module = owner_module(self)
-                if module and await blocked(module, interaction):
-                    return
-                return await _orig(self, interaction, *args, **kwargs)
-
-            setattr(modal_dispatch_patched, marker, patched_by | {id(project)})
-            Modal._scheduled_task = modal_dispatch_patched
-            installed.append("modals")
-
-    return installed
+    return check
 
 
 def attach(
@@ -171,93 +332,37 @@ def attach(
     stale_after: float = 60.0,
     on_denied: Callable[[Any, str], Any] | None = None,
 ) -> list[str]:
-    """Повесить на ``bot`` проверку лицензии/модулей.
+    """Install command and component checks for a project on a Discord bot."""
+    guards = _attached.setdefault(project, [])
+    for existing in guards:
+        if existing.bot is bot:
+            return list(existing.hooks)
 
-    :param message: текст отказа (по умолчанию ``project.denial_message``).
-    :param stale_after: насколько устаревшим может быть состояние лицензии,
-        прежде чем проверка сходит на сервер. Определяет задержку реакции на
-        переключатель в панели (по умолчанию — до 60 секунд).
-    :param on_denied: ``(target, module)`` вместо стандартного ответа.
-    :returns: список установленных хуков (для логов/диагностики).
-    """
-
-    async def _deny(target: Any, module: str) -> None:
-        text = message or getattr(project, "denial_message", "Модуль недоступен.")
-        if on_denied is not None:
-            await _maybe_await(on_denied(target, module))
-        else:
-            await _reply(target, text)
-
-    async def _check(target: Any) -> bool:
-        module = _command_module(target)
-        if not project.owns_module(module):
-            return True  # чужой код — не вмешиваемся
-
-        await project.ensure_fresh(stale_after)
-        if project.module_allowed(module):
-            return True
-
-        await _deny(target, module)
-        log.info("licensed_loader: доступ к модулю %s заблокирован", module)
-        return False
-
-    installed: list[str] = []
-
-    # Префиксные команды — есть во всех ext.commands-ботах.
-    add_check = getattr(bot, "add_check", None)
-    if callable(add_check):
-        try:
-            add_check(_check)
-            installed.append("prefix")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("licensed_loader: add_check не сработал: %s", exc)
-
-    # disnake: отдельный реестр проверок для application commands.
-    add_app_check = getattr(bot, "add_app_command_check", None)
-    if callable(add_app_check):
-        try:
-            add_app_check(
-                _check, slash_commands=True, user_commands=True, message_commands=True
-            )
-            installed.append("app_commands")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("licensed_loader: add_app_command_check не сработал: %s", exc)
-
-    # discord.py 2.x: проверка на уровне дерева команд.
-    tree = getattr(bot, "tree", None)
-    if tree is not None and not installed_has_tree(installed):
-        previous = getattr(tree, "interaction_check", None)
-
-        async def _tree_check(interaction: Any) -> bool:
-            if previous is not None:
-                ok = await _maybe_await(previous(interaction))
-                if ok is False:
-                    return False
-            return await _check(interaction)
-
-        try:
-            tree.interaction_check = _tree_check
-            installed.append("tree")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("licensed_loader: tree.interaction_check не сработал: %s", exc)
-
-    # Кнопки/селекты/модалки не проходят через проверки команд — их диспетчер
-    # приходится оборачивать отдельно, иначе старое сообщение с кнопками
-    # продолжит работать после выключения модуля.
-    installed.extend(_patch_components(bot, project, _deny, stale_after))
-
-    if not installed:
-        log.warning(
-            "licensed_loader: не удалось повесить проверку лицензии на бота (%s). "
-            "Команды выключенного модуля продолжат работать — проверяйте вручную "
-            "через project.module_allowed(__name__).",
-            type(bot).__name__,
+    guard = _Guard(bot, project, message, stale_after, on_denied)
+    try:
+        guard.register_check("add_check", "remove_check", "prefix")
+        guard.register_check(
+            "add_app_command_check", "remove_app_command_check", "app_commands",
+            slash_commands=True, user_commands=True, message_commands=True,
         )
+        tree = getattr(bot, "tree", None)
+        if tree is not None and "app_commands" not in guard.hooks:
+            guard.patch(tree, "interaction_check", _tree_check)
+            guard.hooks.append("tree")
+        _patch_components(guard)
+    except Exception:
+        guard.uninstall()
+        raise
+
+    guards.append(guard)
+    if guard.hooks:
+        log.info("licensed_loader: проверка лицензии активна (%s)", ", ".join(guard.hooks))
     else:
-        log.info("licensed_loader: проверка лицензии активна (%s)", ", ".join(installed))
-    return installed
+        log.warning("licensed_loader: не удалось установить проверку лицензии на бота (%s)", type(bot).__name__)
+    return list(guard.hooks)
 
 
-def installed_has_tree(installed: list[str]) -> bool:
-    """disnake уже покрыл app-команды — второй хук на tree не нужен."""
-    return "app_commands" in installed
+def uninstall(project: Any) -> None:
+    """Remove this project's hooks, restoring methods once the last guard leaves."""
+    for guard in _attached.pop(project, ()):
+        guard.uninstall()

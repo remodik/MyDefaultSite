@@ -5,8 +5,8 @@ from __future__ import annotations
 from typing import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 
+from alembic import context, op
 
 revision: str = "c3d4e5f6a7b8"
 down_revision: str | None = "b2c3d4e5f6a7"
@@ -15,6 +15,8 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
+    base = context.get_context().script.get_revision("000000000001")
+    base.module.ensure_legacy_base()
     with op.batch_alter_table("purchases") as batch:
         batch.add_column(sa.Column("yookassa_payment_id", sa.String(64), nullable=True))
     op.create_index(

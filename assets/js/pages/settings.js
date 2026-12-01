@@ -1,4 +1,5 @@
-import { meApi, resolveApiUrl } from '../api.js';
+import { authApi, meApi, resolveApiUrl } from '../api.js';
+import { renderGoogleButton } from '../google-auth.js';
 import { applyUserAccentColor, escapeHtml, showToast } from '../utils.js';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
@@ -8,6 +9,7 @@ let avatarPreviewEl = null;
 let avatarInputEl = null;
 let avatarUploadBtnEl = null;
 let avatarDeleteBtnEl = null;
+let activeView = null;
 
 let submitHandler = null;
 let avatarChangeHandler = null;
@@ -18,10 +20,12 @@ let currentProfile = null;
 
 function setFormDisabled(disabled) {
     if (!formEl) return;
+    activeView.isBusy = disabled;
     const controls = formEl.querySelectorAll('input, textarea, select, button');
     controls.forEach((control) => {
         control.disabled = disabled;
     });
+    if (!disabled && avatarDeleteBtnEl) avatarDeleteBtnEl.disabled = !currentProfile?.avatar_url;
 }
 
 function getAvatarInitial(profile) {
@@ -32,14 +36,26 @@ function getAvatarInitial(profile) {
 function renderAvatarPreview(profile) {
     if (!avatarPreviewEl) return;
 
-    if (profile?.avatar_url) {
-        avatarPreviewEl.innerHTML = `<img src="${escapeHtml(resolveApiUrl(profile.avatar_url))}" alt="Аватар" class="settings-avatar-image">`;
+    const view = activeView;
+    const preview = avatarPreviewEl;
+    const fallback = document.createElement('span');
+    fallback.className = 'settings-avatar-fallback';
+    fallback.textContent = getAvatarInitial(profile);
+    const url = resolveApiUrl(profile?.avatar_url);
+    if (url) {
+        const image = document.createElement('img');
+        image.className = 'settings-avatar-image';
+        image.alt = 'Аватар';
+        image.addEventListener('error', () => {
+            if (view.isMounted && preview.contains(image)) preview.replaceChildren(fallback);
+        }, { once: true });
+        preview.replaceChildren(image);
+        image.src = url;
     } else {
-        avatarPreviewEl.innerHTML = `<span class="settings-avatar-fallback">${escapeHtml(getAvatarInitial(profile))}</span>`;
+        preview.replaceChildren(fallback);
     }
-
     if (avatarDeleteBtnEl) {
-        avatarDeleteBtnEl.disabled = !profile?.avatar_url;
+        avatarDeleteBtnEl.disabled = view.isBusy || !profile?.avatar_url;
     }
 }
 
@@ -54,28 +70,80 @@ function fillForm(profile) {
     applyUserAccentColor(profile.accent_color || null);
 }
 
-async function loadSettings() {
+async function loadSettings(view) {
     const loadingEl = document.getElementById('settings-loading');
     const bodyEl = document.getElementById('settings-body');
     if (!loadingEl || !bodyEl) return;
 
     try {
         const profile = await meApi.getProfile();
+        if (!view.isMounted) return;
         fillForm(profile);
+        if (profile.can_link_google) mountGoogleLink(view);
         loadingEl.classList.add('hidden');
         bodyEl.classList.remove('hidden');
     } catch (error) {
+        if (!view.isMounted) return;
         loadingEl.classList.add('hidden');
         bodyEl.innerHTML = `
             <div class="v1-empty">
                 <i class="fas fa-exclamation-triangle v1-empty-icon" style="color:var(--v1-red)" aria-hidden="true"></i>
                 <div class="v1-empty-h">Не удалось загрузить настройки</div>
-                <p>${escapeHtml(error.message || 'Ошибка запроса')}</p>
+                <p>${escapeHtml(error?.message || 'Ошибка запроса')}</p>
             </div>
         `;
         bodyEl.classList.remove('hidden');
-        showToast(error.message || 'Ошибка загрузки настроек', 'error');
+        showToast(error?.message || 'Ошибка загрузки настроек', 'error');
     }
+}
+
+function mountGoogleLink(view) {
+    const section = document.getElementById('settings-google-link');
+    const form = section.querySelector('form');
+    const status = section.querySelector('[role="status"]');
+    const submit = form.querySelector('button');
+    let credential;
+    const disposeButton = renderGoogleButton('settings-google-button', {
+        onCredential: (value) => {
+            if (submit.disabled) return;
+            credential = value;
+            status.textContent = '';
+            form.hidden = false;
+            form.elements.password.focus();
+        },
+        onError: (error) => { status.textContent = error.message; },
+    });
+    if (!disposeButton) return;
+    section.hidden = false;
+    const onSubmit = async (event) => {
+        event.preventDefault();
+        if (!credential || submit.disabled) return;
+        submit.disabled = true;
+        try {
+            await authApi.linkGoogle(credential, form.elements.password.value);
+            if (!view.isMounted) return;
+            disposeButton();
+            section.querySelector('#settings-google-button').remove();
+            form.hidden = true;
+            status.textContent = 'Аккаунт Google подключён.';
+        } catch (error) {
+            if (view.isMounted) {
+                form.hidden = true;
+                status.textContent = `${error.message} Выберите аккаунт Google ещё раз.`;
+            }
+        } finally {
+            credential = undefined;
+            form.reset();
+            submit.disabled = false;
+        }
+    };
+    form.addEventListener('submit', onSubmit);
+    view.disposeGoogleLink = () => {
+        disposeButton();
+        form.removeEventListener('submit', onSubmit);
+        credential = undefined;
+        form.reset();
+    };
 }
 
 function validateAvatar(file) {
@@ -86,10 +154,12 @@ function validateAvatar(file) {
 }
 
 function openAvatarPicker() {
-    avatarInputEl?.click();
+    if (activeView?.isMounted && !activeView.isBusy) avatarInputEl?.click();
 }
 
 async function handleAvatarSelected(event) {
+    const view = activeView;
+    if (!view?.isMounted || view.isBusy) return;
     const file = event.target.files?.[0];
     const validationError = validateAvatar(file);
     if (validationError) {
@@ -101,17 +171,22 @@ async function handleAvatarSelected(event) {
     setFormDisabled(true);
     try {
         const profile = await meApi.uploadAvatar(file);
+        if (!view.isMounted) return;
         fillForm(profile);
         showToast('Аватар обновлён', 'success');
     } catch (error) {
-        showToast(error.message || 'Не удалось загрузить аватар', 'error');
+        if (view.isMounted) showToast(error?.message || 'Не удалось загрузить аватар', 'error');
     } finally {
-        if (avatarInputEl) avatarInputEl.value = '';
-        setFormDisabled(false);
+        if (view.isMounted) {
+            if (avatarInputEl) avatarInputEl.value = '';
+            setFormDisabled(false);
+        }
     }
 }
 
 async function handleDeleteAvatar() {
+    const view = activeView;
+    if (!view?.isMounted || view.isBusy) return;
     if (!currentProfile?.avatar_url) {
         showToast('Аватар уже удалён', 'info');
         return;
@@ -120,35 +195,45 @@ async function handleDeleteAvatar() {
     setFormDisabled(true);
     try {
         const profile = await meApi.deleteAvatar();
+        if (!view.isMounted) return;
         fillForm(profile);
         showToast('Аватар удалён', 'success');
     } catch (error) {
-        showToast(error.message || 'Не удалось удалить аватар', 'error');
+        if (view.isMounted) showToast(error?.message || 'Не удалось удалить аватар', 'error');
     } finally {
-        setFormDisabled(false);
+        if (view.isMounted) setFormDisabled(false);
     }
 }
 
 async function handleSubmit(event) {
     event.preventDefault();
-    if (!formEl) return;
+    const view = activeView;
+    if (!view?.isMounted || view.isBusy || !formEl) return;
+
+    const accentColor = formEl.accent_color.value.trim();
+    if (accentColor && !/^#[0-9a-f]{6}$/i.test(accentColor)) {
+        showToast('Введите цвет в формате #RRGGBB', 'error');
+        formEl.accent_color.focus();
+        return;
+    }
 
     const payload = {
         display_name: formEl.display_name.value.trim(),
         bio: formEl.bio.value,
-        accent_color: formEl.accent_color.value.trim() || null,
+        accent_color: accentColor || null,
         privacy_dm: formEl.privacy_dm.value,
     };
 
     setFormDisabled(true);
     try {
         const profile = await meApi.updateProfile(payload);
+        if (!view.isMounted) return;
         fillForm(profile);
         showToast('Настройки сохранены', 'success');
     } catch (error) {
-        showToast(error.message || 'Не удалось сохранить настройки', 'error');
+        if (view.isMounted) showToast(error?.message || 'Не удалось сохранить настройки', 'error');
     } finally {
-        setFormDisabled(false);
+        if (view.isMounted) setFormDisabled(false);
     }
 }
 
@@ -185,7 +270,7 @@ export function render() {
                                             <i class="fas fa-upload"></i>
                                             Загрузить фото
                                         </button>
-                                        <button type="button" id="settings-avatar-delete" class="v1-btn v1-btn-danger v1-btn-sm">
+                                        <button type="button" id="settings-avatar-delete" class="v1-btn v1-btn-danger v1-btn-sm" disabled>
                                             <i class="fas fa-trash"></i>
                                             Удалить
                                         </button>
@@ -247,6 +332,17 @@ export function render() {
                             </button>
                         </div>
                     </form>
+                    <section id="settings-google-link" hidden>
+                        <h2>Вход через Google</h2>
+                        <p>Выберите Google-аккаунт с тем же email и подтвердите пароль сайта.</p>
+                        <div id="settings-google-button"></div>
+                        <form class="v1-form" hidden>
+                            <label class="v1-label" for="settings-link-password">Текущий пароль сайта</label>
+                            <input class="v1-input" id="settings-link-password" name="password" type="password" autocomplete="current-password" required>
+                            <button type="submit" class="v1-btn">Подключить Google</button>
+                        </form>
+                        <p role="status"></p>
+                    </section>
                 </div>
             </div>
         </div>
@@ -254,6 +350,8 @@ export function render() {
 }
 
 export function mount() {
+    const view = { isMounted: true, isBusy: false };
+    activeView = view;
     formEl = document.getElementById('profile-settings-form');
     avatarPreviewEl = document.getElementById('settings-avatar-preview');
     avatarInputEl = document.getElementById('settings-avatar-input');
@@ -271,10 +369,15 @@ export function mount() {
     avatarUploadBtnEl?.addEventListener('click', avatarPickHandler);
     avatarDeleteBtnEl?.addEventListener('click', avatarDeleteHandler);
 
-    loadSettings();
+    return loadSettings(view);
 }
 
 export function unmount() {
+    if (activeView) {
+        activeView.isMounted = false;
+        activeView.disposeGoogleLink?.();
+    }
+    activeView = null;
     formEl?.removeEventListener('submit', submitHandler);
     avatarInputEl?.removeEventListener('change', avatarChangeHandler);
     avatarPreviewEl?.removeEventListener('click', avatarPickHandler);

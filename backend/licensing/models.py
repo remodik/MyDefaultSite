@@ -12,26 +12,27 @@ project; individual files can be toggled per-license via **module overrides**.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
+from uuid import uuid4
 
+from core.time import UTCDateTime, utc_now
+from database import Base
 from sqlalchemy import (
     Boolean,
-    DateTime,
+    CheckConstraint,
     ForeignKey,
     Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from database import Base
-
-# License statuses. ``unlocked`` is the terminal "delivered for good" marker:
-# the code has been handed over permanently and the server is no longer the
-# gatekeeper for this license (see task priorities).
 LICENSE_STATUSES = ("active", "suspended", "revoked", "unlocked")
 LICENSE_PLANS = ("month", "year", "lifetime")
+LicenseMode = Literal["local", "remote"]
 
 # Payment lifecycle, tracked separately from ``status`` because money and
 # access are different things: a license can be ``active`` (bot works) while
@@ -52,7 +53,7 @@ class LicProject(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(120), nullable=False, unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
     files: Mapped[list["LicProjectFile"]] = relationship(
         back_populates="project", cascade="all, delete-orphan"
@@ -70,18 +71,14 @@ class LicProjectFile(Base):
     project_id: Mapped[int] = mapped_column(
         ForeignKey("lic_projects.id", ondelete="CASCADE"), nullable=False
     )
-    # e.g. "economy/core.py" — preserves the package layout.
     relative_path: Mapped[str] = mapped_column(String(512), nullable=False)
-    # AES-GCM ciphertext of the source (encrypted at rest with the master key).
     content_enc: Mapped[str] = mapped_column(Text, nullable=False)
-    # SHA-256 of the *plaintext* source, for integrity display / diffing.
     checksum: Mapped[str] = mapped_column(String(64), nullable=False)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
-    # Global enable flag (off = nobody gets this file).
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
+        UTCDateTime(), default=utc_now, onupdate=utc_now, nullable=False
     )
 
     project: Mapped["LicProject"] = relationship(back_populates="files")
@@ -93,12 +90,15 @@ class LicClient(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     contact: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    token_version: Mapped[str] = mapped_column(String(32), default=lambda: uuid4().hex)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
 
 class LicLicense(Base):
     __tablename__ = "lic_licenses"
     __table_args__ = (
+        CheckConstraint("mode IN ('local', 'remote')", name="ck_lic_licenses_mode"),
         Index("ix_lic_licenses_key_hash", "key_hash", unique=True),
         Index("ix_lic_licenses_client_id", "client_id"),
         Index("ix_lic_licenses_project_id", "project_id"),
@@ -112,32 +112,25 @@ class LicLicense(Base):
     project_id: Mapped[int] = mapped_column(
         ForeignKey("lic_projects.id", ondelete="CASCADE"), nullable=False
     )
-    # We store only the hash + last 4 chars; the plaintext key is shown once.
     key_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     key_last4: Mapped[str] = mapped_column(String(4), nullable=False)
     status: Mapped[str] = mapped_column(String(16), default="active", nullable=False)
+    mode: Mapped[LicenseMode | None] = mapped_column(String(8))
     plan: Mapped[str] = mapped_column(String(8), default="lifetime", nullable=False)
     hardware_fingerprint: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # Free-form admin note / last status reason.
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     note: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
-    # --- billing (shown to the client in the portal) ----------------------- #
-    # Whole currency units (no minor units), matching the site's existing
-    # `donations.amount` / `purchases.amount` convention. NULL = no price set.
     price_amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
     price_currency: Mapped[str] = mapped_column(String(3), default="RUB", nullable=False)
     payment_status: Mapped[str] = mapped_column(String(16), default="none", nullable=False)
-    # Payment details the client sees (card number, SBP phone, terms…).
     payment_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # When the client claimed to have paid — a claim, not proof.
-    payment_claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    # When the owner confirmed the money actually arrived.
-    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    payment_claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.now, onupdate=datetime.now, nullable=False
+        UTCDateTime(), default=utc_now, onupdate=utc_now, nullable=False
     )
 
 
@@ -169,7 +162,6 @@ class LicAccessLog(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    # Nullable: a request with an unknown key has no license row.
     license_id: Mapped[int | None] = mapped_column(
         ForeignKey("lic_licenses.id", ondelete="SET NULL"), nullable=True
     )
@@ -179,12 +171,11 @@ class LicAccessLog(Base):
     attempted_key_last4: Mapped[str | None] = mapped_column(String(4), nullable=True)
     mode: Mapped[str | None] = mapped_column(String(8), nullable=True)  # local / remote
     entrypoint: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    requested_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(256), nullable=True)
     hardware_fingerprint: Mapped[str | None] = mapped_column(String(256), nullable=True)
     success: Mapped[bool] = mapped_column(Boolean, nullable=False)
-    # revoked / expired / fingerprint_mismatch / rate_limited / module_disabled / ok / ...
     reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
@@ -202,11 +193,10 @@ class LicSecurityFlag(Base):
     license_id: Mapped[int] = mapped_column(
         ForeignKey("lic_licenses.id", ondelete="CASCADE"), nullable=False
     )
-    # scrape_rate / multi_fingerprint / repeated_failures
     flag_type: Mapped[str] = mapped_column(String(32), nullable=False)
-    detected_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    detected_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
     details: Mapped[str | None] = mapped_column(Text, nullable=True)  # JSON
     auto_action: Mapped[str | None] = mapped_column(String(32), nullable=True)  # e.g. "suspended"
     resolved: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     resolution: Mapped[str | None] = mapped_column(String(32), nullable=True)  # revoked / dismissed
-    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)

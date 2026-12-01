@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
-
+from core.time import UTCDateTime, utc_now
 from database import Base
+from sqlalchemy import Boolean, ForeignKey, Index, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
 
 
 class License(Base):
@@ -20,10 +20,10 @@ class License(Base):
     key: Mapped[str] = mapped_column(String(14), nullable=False, unique=True)
     used: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     hwid: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    activated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    expires_at:   Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    expires_at:   Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     offline_token: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
 
     user_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -44,4 +44,4 @@ class LicenseLog(Base):
     key:  Mapped[str | None] = mapped_column(String(14), nullable=True)
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     details: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)

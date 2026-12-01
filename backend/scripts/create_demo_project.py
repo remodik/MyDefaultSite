@@ -1,14 +1,14 @@
 import asyncio
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
+
+from core.time import utc_now
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from database import File, Project, User, async_session_factory
 from sqlalchemy import select
-
-from database import Project, File, User, async_session_factory, init_models
 
 README_CONTENT = '''# Discord Bot Example
 
@@ -89,7 +89,7 @@ class Bot(commands.Bot):
                 title="Welcome!",
                 description=f"Welcome to the server, {member.mention}!",
                 color=discord.Color.green(),
-                timestamp=datetime.now()
+                timestamp=utc_now()
             )
             embed.set_thumbnail(url=member.display_avatar.url)
             await channel.send(embed=embed)
@@ -179,7 +179,6 @@ client.login(process.env.DISCORD_TOKEN);
 
 
 async def create_demo_project():
-    await init_models()
     
     async with async_session_factory() as session:
         result = await session.execute(select(Project).where(Project.name == "Discord Bot Example"))
@@ -202,7 +201,7 @@ async def create_demo_project():
             name="Discord Bot Example",
             description="Example Discord bot project with Python and JavaScript implementations",
             created_by=admin.id,
-            created_at=datetime.now(),
+            created_at=utc_now(),
         )
         session.add(project)
 
@@ -220,15 +219,15 @@ async def create_demo_project():
                 content=content,
                 file_type=file_type,
                 is_binary=False,
-                created_at=datetime.now(),
-                updated_at=datetime.now(),
+                created_at=utc_now(),
+                updated_at=utc_now(),
             )
             session.add(file)
         
         await session.commit()
         print("Demo project created successfully!")
-        print(f"Project: Discord Bot Example")
-        print(f"Files: README.md, bot.py, bot.js")
+        print("Project: Discord Bot Example")
+        print("Files: README.md, bot.py, bot.js")
 
 
 if __name__ == "__main__":

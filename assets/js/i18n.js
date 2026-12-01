@@ -15,7 +15,8 @@ const DICT = {
         file_home: 'index.js', file_services: 'services.js', file_works: 'works/',
         file_bot: 'bot.py', file_courses: 'courses.md', file_chat: 'chat.js',
         file_projects: 'projects.json', file_contact: 'contacts.yml',
-        file_profile: 'profile.js', file_admin: 'admin.js',
+        file_profile: 'profile.js', file_admin: 'admin.js', file_vault: 'vault.md',
+        nav_vault: 'Заметки',
         file_login: 'login.js', file_register: 'register.js',
         
         nav_home: 'Главная', nav_services: 'Услуги', nav_works: 'Работы',
@@ -245,7 +246,8 @@ const DICT = {
         file_home: 'index.js', file_services: 'services.js', file_works: 'works/',
         file_bot: 'bot.py', file_courses: 'courses.md', file_chat: 'chat.js',
         file_projects: 'projects.json', file_contact: 'contacts.yml',
-        file_profile: 'profile.js', file_admin: 'admin.js',
+        file_profile: 'profile.js', file_admin: 'admin.js', file_vault: 'vault.md',
+        nav_vault: 'Notes',
         file_login: 'login.js', file_register: 'register.js',
         nav_home: 'Home', nav_services: 'Services', nav_works: 'Works',
         nav_bot: 'Bot', nav_courses: 'Courses', nav_projects: 'Projects',
@@ -1558,10 +1560,6 @@ export function applyDom(root) {
     scope.querySelectorAll('[data-i18n]').forEach(el => {
         const key = el.getAttribute('data-i18n');
         if (key) el.textContent = t(key);
-    });
-    scope.querySelectorAll('[data-i18n-html]').forEach(el => {
-        const key = el.getAttribute('data-i18n-html');
-        if (key) el.innerHTML = t(key);
     });
     scope.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
         const key = el.getAttribute('data-i18n-placeholder');

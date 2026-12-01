@@ -10,16 +10,16 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
+from core.time import as_utc, utc_now
+from database import get_session
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import HTMLResponse
-from sqlalchemy import delete, func, select
-from sqlalchemy.ext.asyncio import AsyncSession
-
-from database import get_session
 from licensing import crypto
 from licensing.deps import get_current_admin
 from licensing.models import (
+    LICENSE_STATUSES,
     LicAccessLog,
     LicClient,
     LicLicense,
@@ -34,18 +34,21 @@ from licensing.schemas import (
     ClientUpdate,
     LicenseCreate,
     LicenseExtend,
+    LicenseModeUpdate,
     LicensePriceUpdate,
     LicenseStatusUpdate,
     ModuleOverrideUpdate,
     PaymentConfirm,
     ProjectCreate,
-    ProjectFileToggle,
     ProjectFilesUpload,
+    ProjectFileToggle,
     ProjectUpdate,
     SecurityFlagResolve,
     dt_iso,
 )
 from licensing.security import monitor
+from sqlalchemy import and_, case, delete, func, or_, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 admin_router = APIRouter(
     prefix="/api/v1/licensing/admin",
@@ -57,7 +60,7 @@ _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 def _plan_expiry(plan: str, base: datetime | None = None) -> datetime | None:
-    base = base or datetime.now()
+    base = base or utc_now()
     if plan == "month":
         return base + timedelta(days=30)
     if plan == "year":
@@ -102,7 +105,7 @@ async def create_project(body: ProjectCreate, session: AsyncSession = Depends(ge
     exists = await session.scalar(select(LicProject).where(LicProject.slug == body.slug))
     if exists:
         raise HTTPException(status_code=409, detail="A project with this slug already exists")
-    project = LicProject(name=body.name, slug=body.slug, description=body.description, created_at=datetime.now())
+    project = LicProject(name=body.name, slug=body.slug, description=body.description, created_at=utc_now())
     session.add(project)
     await session.commit()
     await session.refresh(project)
@@ -171,6 +174,9 @@ async def upload_files(project_id: int, body: ProjectFilesUpload, session: Async
 
     Re-uploading an existing ``relative_path`` bumps its version.
     """
+    if len({file.relative_path for file in body.files}) != len(body.files):
+        raise HTTPException(status_code=400, detail="Duplicate file path in upload")
+
     project = await session.get(LicProject, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
@@ -192,7 +198,7 @@ async def upload_files(project_id: int, body: ProjectFilesUpload, session: Async
                 f.content_enc = enc
                 f.checksum = checksum
                 f.version += 1
-                f.updated_at = datetime.now()
+                f.updated_at = utc_now()
         else:
             f = LicProjectFile(
                 project_id=project_id,
@@ -201,15 +207,13 @@ async def upload_files(project_id: int, body: ProjectFilesUpload, session: Async
                 checksum=checksum,
                 version=1,
                 is_enabled=True,
-                created_at=datetime.now(),
-                updated_at=datetime.now(),
+                created_at=utc_now(),
+                updated_at=utc_now(),
             )
             session.add(f)
         saved.append(f)
 
     await session.commit()
-    for f in saved:
-        await session.refresh(f)
     runtime.invalidate_project(project_id)
     return [_file_dict(f) for f in saved]
 
@@ -254,6 +258,7 @@ def _client_dict(c: LicClient, license_count: int | None = None) -> dict[str, An
         "id": c.id,
         "name": c.name,
         "contact": c.contact,
+        "is_active": c.is_active,
         "created_at": dt_iso(c.created_at),
         "license_count": license_count,
     }
@@ -261,19 +266,22 @@ def _client_dict(c: LicClient, license_count: int | None = None) -> dict[str, An
 
 @admin_router.get("/clients")
 async def list_clients(session: AsyncSession = Depends(get_session)) -> list[dict[str, Any]]:
-    clients = (await session.execute(select(LicClient).order_by(LicClient.created_at.desc()))).scalars().all()
-    out = []
-    for c in clients:
-        lc = await session.scalar(
-            select(func.count()).select_from(LicLicense).where(LicLicense.client_id == c.id)
-        )
-        out.append(_client_dict(c, lc))
-    return out
+    counts = (
+        select(LicLicense.client_id, func.count().label("license_count"))
+        .group_by(LicLicense.client_id)
+        .subquery()
+    )
+    rows = await session.execute(
+        select(LicClient, func.coalesce(counts.c.license_count, 0))
+        .outerjoin(counts, counts.c.client_id == LicClient.id)
+        .order_by(LicClient.created_at.desc())
+    )
+    return [_client_dict(client, count) for client, count in rows]
 
 
 @admin_router.post("/clients", status_code=status.HTTP_201_CREATED)
 async def create_client(body: ClientCreate, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    client = LicClient(name=body.name, contact=body.contact, created_at=datetime.now())
+    client = LicClient(name=body.name, contact=body.contact, created_at=utc_now())
     session.add(client)
     await session.commit()
     await session.refresh(client)
@@ -282,13 +290,23 @@ async def create_client(body: ClientCreate, session: AsyncSession = Depends(get_
 
 @admin_router.patch("/clients/{client_id}")
 async def update_client(client_id: int, body: ClientUpdate, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    client = await session.get(LicClient, client_id)
+    changes = body.model_dump(exclude_none=True, exclude={"revoke_portal_sessions"})
+    if body.revoke_portal_sessions:
+        changes["token_version"] = uuid4().hex
+    elif body.is_active is not None:
+        changes["token_version"] = case(
+            (LicClient.is_active != body.is_active, uuid4().hex),
+            else_=LicClient.token_version,
+        )
+    if changes:
+        result = await session.execute(
+            update(LicClient).where(LicClient.id == client_id).values(**changes).returning(LicClient)
+        )
+        client = result.scalar_one_or_none()
+    else:
+        client = await session.get(LicClient, client_id)
     if not client:
         raise HTTPException(status_code=404, detail="Client not found")
-    if body.name is not None:
-        client.name = body.name
-    if body.contact is not None:
-        client.contact = body.contact
     await session.commit()
     return _client_dict(client)
 
@@ -316,6 +334,7 @@ async def _license_dict(session: AsyncSession, lic: LicLicense) -> dict[str, Any
         "project_slug": project.slug if project else None,
         "key_last4": lic.key_last4,
         "status": lic.status,
+        "mode": lic.mode,
         "plan": lic.plan,
         "hardware_fingerprint": lic.hardware_fingerprint,
         "expires_at": dt_iso(lic.expires_at),
@@ -346,7 +365,6 @@ async def list_licenses(
     if status_filter:
         query = query.where(LicLicense.status == status_filter)
     if payment_status:
-        # Mainly to surface `payment_status=pending` — the claims awaiting you.
         query = query.where(LicLicense.payment_status == payment_status)
     licenses = (await session.execute(query)).scalars().all()
     return [await _license_dict(session, lic) for lic in licenses]
@@ -361,7 +379,6 @@ async def create_license(body: LicenseCreate, session: AsyncSession = Depends(ge
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    # Generate a unique key (retry on the astronomically-unlikely hash clash).
     for _ in range(10):
         license_key = crypto.generate_license_key()
         key_hash = crypto.hash_license_key(license_key)
@@ -376,11 +393,12 @@ async def create_license(body: LicenseCreate, session: AsyncSession = Depends(ge
         key_hash=key_hash,
         key_last4=license_key[-4:],
         status="active",
+        mode=body.mode,
         plan=body.plan,
         hardware_fingerprint=body.hardware_fingerprint,
         expires_at=_plan_expiry(body.plan),
         note=body.note,
-        created_at=datetime.now(),
+        created_at=utc_now(),
     )
     session.add(lic)
     await session.commit()
@@ -391,13 +409,22 @@ async def create_license(body: LicenseCreate, session: AsyncSession = Depends(ge
     return data
 
 
+@admin_router.patch("/licenses/{license_id}/mode")
+async def update_license_mode(license_id: int, body: LicenseModeUpdate, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    lic = await session.get(LicLicense, license_id)
+    if not lic:
+        raise HTTPException(status_code=404, detail="License not found")
+    lic.mode = body.mode
+    await session.commit()
+    runtime.invalidate_license(license_id)
+    return await _license_dict(session, lic)
+
+
 @admin_router.patch("/licenses/{license_id}/status")
 async def update_license_status(license_id: int, body: LicenseStatusUpdate, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     lic = await session.get(LicLicense, license_id)
     if not lic:
         raise HTTPException(status_code=404, detail="License not found")
-    # ``unlocked`` means the code was handed over for good. Honour that: a
-    # license already delivered cannot be quietly suspended or revoked later.
     if lic.status == "unlocked" and body.status != "unlocked":
         raise HTTPException(
             status_code=409,
@@ -408,12 +435,11 @@ async def update_license_status(license_id: int, body: LicenseStatusUpdate, sess
         )
     lic.status = body.status
     lic.note = f"manual: {body.status}"
+    if body.status == "active":
+        await monitor.reset(lic.key_hash)
     await session.commit()
-    # Any non-active status must not keep serving from a warm cache.
     if body.status in ("suspended", "revoked"):
         runtime.invalidate_license(license_id)
-    if body.status == "active":
-        monitor.reset(lic.key_hash)  # clear stale anomaly windows on reactivation
     return await _license_dict(session, lic)
 
 
@@ -424,11 +450,11 @@ async def extend_license(license_id: int, body: LicenseExtend, session: AsyncSes
         raise HTTPException(status_code=404, detail="License not found")
     if body.expires_at is not None:
         try:
-            lic.expires_at = datetime.fromisoformat(body.expires_at.replace("Z", "+00:00")).replace(tzinfo=None)
+            lic.expires_at = as_utc(datetime.fromisoformat(body.expires_at))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid expires_at") from exc
     elif body.plan is not None:
-        base = lic.expires_at if (lic.expires_at and lic.expires_at > datetime.now()) else datetime.now()
+        base = lic.expires_at if (lic.expires_at and lic.expires_at > utc_now()) else utc_now()
         lic.plan = body.plan
         lic.expires_at = _plan_expiry(body.plan, base)
     await session.commit()
@@ -457,8 +483,6 @@ async def set_license_price(
         lic.payment_instructions = body.payment_instructions
 
     if lic.payment_status != "paid":
-        # Re-pricing an unpaid license also withdraws any outstanding claim:
-        # the client is being asked for a different amount now.
         lic.payment_status = "unpaid" if body.price_amount is not None else "none"
         lic.payment_claimed_at = None
 
@@ -480,15 +504,13 @@ async def confirm_payment(
         raise HTTPException(status_code=404, detail="License not found")
 
     lic.payment_status = "paid"
-    lic.paid_at = datetime.now()
+    lic.paid_at = utc_now()
     if body.unlock:
         lic.status = "unlocked"
     lic.note = body.note or ("paid + unlocked" if body.unlock else "paid")
     await session.commit()
 
     if body.unlock:
-        # Nothing may be served from a cache built while the license was still
-        # gated; unlocked licenses skip expiry/fingerprint checks entirely.
         runtime.invalidate_license(license_id)
     return await _license_dict(session, lic)
 
@@ -627,7 +649,7 @@ async def list_logs(
     for bound, op in ((date_from, ">="), (date_to, "<=")):
         if bound:
             try:
-                dt = datetime.fromisoformat(bound.replace("Z", "+00:00")).replace(tzinfo=None)
+                dt = as_utc(datetime.fromisoformat(bound))
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="Invalid date filter") from exc
             cond = LicAccessLog.requested_at >= dt if op == ">=" else LicAccessLog.requested_at <= dt
@@ -666,23 +688,34 @@ async def list_logs(
 # --------------------------------------------------------------------------- #
 # Security events
 # --------------------------------------------------------------------------- #
+def _can_reactivate(now: datetime):
+    return and_(
+        LicLicense.status == "suspended",
+        or_(LicLicense.expires_at.is_(None), LicLicense.expires_at > now),
+    )
+
+
 @admin_router.get("/security-events")
 async def list_security_events(
     session: AsyncSession = Depends(get_session),
     resolved: bool | None = Query(None),
     limit: int = Query(100, ge=1, le=500),
 ) -> list[dict[str, Any]]:
-    query = select(LicSecurityFlag).order_by(LicSecurityFlag.detected_at.desc()).limit(limit)
+    query = (
+        select(LicSecurityFlag, LicLicense.key_last4, _can_reactivate(utc_now()))
+        .outerjoin(LicLicense, LicLicense.id == LicSecurityFlag.license_id)
+        .order_by(LicSecurityFlag.detected_at.desc())
+        .limit(limit)
+    )
     if resolved is not None:
         query = query.where(LicSecurityFlag.resolved.is_(resolved))
-    rows = (await session.execute(query)).scalars().all()
-    out = []
-    for r in rows:
-        lic = await session.get(LicLicense, r.license_id)
-        out.append({
+    rows = await session.execute(query)
+    return [
+        {
             "id": r.id,
             "license_id": r.license_id,
-            "license_last4": lic.key_last4 if lic else None,
+            "license_last4": last4,
+            "can_reactivate": bool(can_reactivate),
             "flag_type": r.flag_type,
             "detected_at": dt_iso(r.detected_at),
             "details": r.details,
@@ -690,30 +723,36 @@ async def list_security_events(
             "resolved": r.resolved,
             "resolution": r.resolution,
             "resolved_at": dt_iso(r.resolved_at),
-        })
-    return out
+        }
+        for r, last4, can_reactivate in rows
+    ]
 
 
 @admin_router.patch("/security-events/{flag_id}")
 async def resolve_security_event(flag_id: int, body: SecurityFlagResolve, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    """Confirm (revoke the license) or dismiss (reactivate) a flagged event."""
+    """Resolve the event and apply an explicitly requested license change."""
     flag = await session.get(LicSecurityFlag, flag_id)
     if not flag:
         raise HTTPException(status_code=404, detail="Security event not found")
-    lic = await session.get(LicLicense, flag.license_id)
-    if lic:
-        if body.resolution == "revoke":
-            lic.status = "revoked"
-            lic.note = "revoked via security event"
-            runtime.invalidate_license(lic.id)
-        else:  # dismiss → treat as false positive, reactivate
-            lic.status = "active"
-            lic.note = "reactivated via security event"
-            monitor.reset(lic.key_hash)
+    now = utc_now()
+    license_update = update(LicLicense).where(LicLicense.id == flag.license_id)
+    if body.resolution == "revoke":
+        await session.execute(license_update.values(status="revoked", note="revoked via security event"))
+    elif body.resolution == "reactivate":
+        key_hash = await session.scalar(
+            license_update.where(_can_reactivate(now))
+            .values(status="active", note="reactivated via security event")
+            .returning(LicLicense.key_hash)
+        )
+        if key_hash is None:
+            raise HTTPException(status_code=409, detail="Only suspended, unexpired licenses can be reactivated")
+        await monitor.reset(key_hash)
     flag.resolved = True
     flag.resolution = body.resolution
-    flag.resolved_at = datetime.now()
+    flag.resolved_at = now
     await session.commit()
+    if body.resolution == "revoke":
+        runtime.invalidate_license(flag.license_id)
     return {"id": flag.id, "resolved": True, "resolution": body.resolution}
 
 
@@ -722,37 +761,26 @@ async def resolve_security_event(flag_id: int, body: SecurityFlagResolve, sessio
 # --------------------------------------------------------------------------- #
 @admin_router.get("/dashboard")
 async def dashboard(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
-    # Active licenses per project.
-    projects = (await session.execute(select(LicProject))).scalars().all()
-    per_project = []
-    for p in projects:
-        counts: dict[str, int] = {}
-        rows = (
-            await session.execute(
-                select(LicLicense.status, func.count())
-                .where(LicLicense.project_id == p.id)
-                .group_by(LicLicense.status)
-            )
-        ).all()
-        for stat, cnt in rows:
-            counts[stat] = cnt
-        per_project.append({
-            "project_id": p.id,
-            "slug": p.slug,
-            "name": p.name,
-            "active": counts.get("active", 0),
-            "suspended": counts.get("suspended", 0),
-            "revoked": counts.get("revoked", 0),
-            "unlocked": counts.get("unlocked", 0),
-        })
+    projects = await session.execute(
+        select(
+            LicProject.id.label("project_id"),
+            LicProject.slug,
+            LicProject.name,
+            *(
+                func.count(LicLicense.id).filter(LicLicense.status == name).label(name)
+                for name in LICENSE_STATUSES
+            ),
+        )
+        .outerjoin(LicLicense, LicLicense.project_id == LicProject.id)
+        .group_by(LicProject.id, LicProject.slug, LicProject.name)
+        .order_by(LicProject.id)
+    )
 
     recent = (
         await session.execute(select(LicAccessLog).order_by(LicAccessLog.requested_at.desc()).limit(20))
     ).scalars().all()
 
-    # Anomaly hints: failing IPs in the last hour, and keys hitting many
-    # distinct fingerprints.
-    since = datetime.now() - timedelta(hours=1)
+    since = utc_now() - timedelta(hours=1)
     failing_ips = (
         await session.execute(
             select(LicAccessLog.ip_address, func.count())
@@ -779,7 +807,7 @@ async def dashboard(session: AsyncSession = Depends(get_session)) -> dict[str, A
     )
 
     return {
-        "projects": per_project,
+        "projects": [dict(project) for project in projects.mappings()],
         "recent_access": [
             {
                 "id": r.id,

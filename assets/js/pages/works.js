@@ -1,5 +1,5 @@
-import { API_URL } from '../api.js';
-import { isAdmin, getToken } from '../auth.js';
+import { apiFetch, extractErrorMessage, readApiResponse } from '../api.js';
+import { isAdmin } from '../auth.js';
 import { router } from '../router.js';
 import { showToast, escapeHtml, formatDate } from '../utils.js';
 import { showModal, closeModal, confirmModal } from '../components/modal.js';
@@ -15,11 +15,9 @@ const SUBJECT_ICONS = {
 };
 
 function getIconClass(name) {
-    const value = (name || '').trim();
-    if (!value) return 'fas fa-book';
-    if (value.startsWith('fa-')) return `fas ${value}`;
-    if (value.includes(' ')) return value;
-    return `fas fa-${value}`;
+    if (typeof name !== 'string' || !name || /[^a-z0-9-]/i.test(name)) return 'fas fa-book';
+    const value = name.toLowerCase();
+    return value.startsWith('fa-') ? `fas ${value}` : `fas fa-${value}`;
 }
 
 function uniqueSubjects() {
@@ -121,7 +119,7 @@ function renderList() {
                 <article class="v1-wcard fade-in" data-slug="${escapeHtml(work.slug)}">
                     <div class="v1-wcard-top">
                         <span class="v1-wcard-icon">
-                            <i class="${getIconClass(work.icon)}"></i>
+                            <i class="${escapeHtml(getIconClass(work.icon))}"></i>
                         </span>
                         ${!work.is_published ? `<span class="v1-tag-warn">${escapeHtml(t('work_draft'))}</span>` : ''}
                     </div>
@@ -170,14 +168,14 @@ function renderList() {
     container.querySelectorAll('article[data-slug]').forEach(card => {
         card.addEventListener('click', (e) => {
             if (e.target.closest('button')) return;
-            router.navigate(`/works/${card.dataset.slug}`);
+            router.navigate(`/works/${encodeURIComponent(card.dataset.slug)}`);
         });
     });
 
     container.querySelectorAll('.work-open-btn').forEach(btn => {
         btn.addEventListener('click', (e) => {
             e.stopPropagation();
-            router.navigate(`/works/${btn.dataset.slug}`);
+            router.navigate(`/works/${encodeURIComponent(btn.dataset.slug)}`);
         });
     });
 
@@ -207,13 +205,9 @@ function renderList() {
 async function loadWorks() {
     const container = document.getElementById('works-content');
     try {
-        const headers = {};
-        const token = getToken();
-        if (token) headers['Authorization'] = `Bearer ${token}`;
-
-        const response = await fetch(`${API_URL}/api/works`, { headers });
+        const response = await apiFetch('/api/works');
         if (!response.ok) throw new Error('Не удалось загрузить список');
-        works = await response.json();
+        works = await readApiResponse(response);
         renderFilters();
         renderList();
     } catch (error) {
@@ -334,14 +328,13 @@ async function submitUpload() {
     }
 
     try {
-        const response = await fetch(`${API_URL}/api/works`, {
+        const response = await apiFetch(`/api/works`, {
             method: 'POST',
-            headers: { 'Authorization': `Bearer ${getToken()}` },
             body: fd,
         });
         if (!response.ok) {
             const err = await response.json().catch(() => ({}));
-            throw new Error(err.detail || 'Не удалось загрузить');
+            throw new Error(extractErrorMessage(err) || 'Не удалось загрузить');
         }
         showToast('Работа загружена', 'success');
         closeModal();
@@ -432,17 +425,16 @@ async function saveWorkEdits(originalSlug) {
     }
 
     try {
-        const response = await fetch(`${API_URL}/api/works/${encodeURIComponent(originalSlug)}`, {
+        const response = await apiFetch(`/api/works/${encodeURIComponent(originalSlug)}`, {
             method: 'PUT',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${getToken()}`,
             },
             body: JSON.stringify(payload),
         });
         if (!response.ok) {
             const err = await response.json().catch(() => ({}));
-            throw new Error(err.detail || 'Ошибка сохранения');
+            throw new Error(extractErrorMessage(err) || 'Ошибка сохранения');
         }
         showToast('Сохранено', 'success');
         closeModal();
@@ -485,14 +477,13 @@ function showReplaceContentModal(slug) {
             const fd = new FormData();
             fd.append('file', fileInput.files[0]);
             try {
-                const response = await fetch(`${API_URL}/api/works/${encodeURIComponent(slug)}/content`, {
+                const response = await apiFetch(`/api/works/${encodeURIComponent(slug)}/content`, {
                     method: 'PUT',
-                    headers: { 'Authorization': `Bearer ${getToken()}` },
                     body: fd,
                 });
                 if (!response.ok) {
                     const err = await response.json().catch(() => ({}));
-                    throw new Error(err.detail || 'Ошибка');
+                    throw new Error(extractErrorMessage(err) || 'Ошибка');
                 }
                 showToast('HTML обновлён', 'success');
                 closeModal();
@@ -507,13 +498,12 @@ function showReplaceContentModal(slug) {
 function deleteWork(slug) {
     confirmModal('Удалить эту работу безвозвратно?', async () => {
         try {
-            const response = await fetch(`${API_URL}/api/works/${encodeURIComponent(slug)}`, {
+            const response = await apiFetch(`/api/works/${encodeURIComponent(slug)}`, {
                 method: 'DELETE',
-                headers: { 'Authorization': `Bearer ${getToken()}` },
             });
             if (!response.ok) {
                 const err = await response.json().catch(() => ({}));
-                throw new Error(err.detail || 'Ошибка удаления');
+                throw new Error(extractErrorMessage(err) || 'Ошибка удаления');
             }
             showToast('Удалено', 'success');
             await loadWorks();

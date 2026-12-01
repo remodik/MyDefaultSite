@@ -1,30 +1,33 @@
 import { coursesApi, resolveApiUrl } from '../api.js';
 import { isAdmin, isAuthenticated } from '../auth.js';
 import { router } from '../router.js';
-import { showToast, escapeHtml, renderMarkdown } from '../utils.js';
+import { showToast, escapeHtml, renderMarkdown, renderMarkdownMath, safeRedirect } from '../utils.js';
 import { showModal, closeModal, confirmModal } from '../components/modal.js';
 
 let course = null;
 let purchases = [];
-let currentCourseId = null;
+let activeView = null;
+
+const PURCHASE_BUTTONS = '#purchase-course-btn, #purchase-course-retry-btn, .purchase-part-btn';
 
 const SBP_PHONE_FALLBACK = '+7 987 745 65 36';
 const SBP_BANK_FALLBACK = 'Т-банк / Сбер';
 
 function formatPrice(amount) {
-    return `${Number(amount || 0).toLocaleString('ru-RU')} ₽`;
+    return `${escapeHtml(String(Number(amount || 0).toLocaleString('ru-RU')))} ₽`;
 }
 
 function renderCover() {
-    if (course?.cover_url) {
+    const coverUrl = resolveApiUrl(course?.cover_url);
+    if (coverUrl) {
         return `
             <div class="course-detail-cover-frame">
                 <img
-                    src="${escapeHtml(resolveApiUrl(course?.cover_url))}"
+                    src="${escapeHtml(coverUrl)}"
                     alt="${escapeHtml(course.title)}"
                     class="course-detail-cover-image"
                     referrerpolicy="no-referrer"
-                    onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"
+                    data-course-cover
                 >
                 <div class="course-detail-cover-fallback hidden">
                     <i class="fas fa-graduation-cap" aria-hidden="true"></i>
@@ -196,7 +199,7 @@ function renderPartsList() {
                                 <div class="v1-actions v1-actions-between v1-actions-start">
                                     <div>
                                         <div class="v1-actions">
-                                            <span class="v1-soft">${globalIndex}.</span>
+                                            <span class="v1-soft">${escapeHtml(String(globalIndex))}.</span>
                                             <h3 class="v1-card-h">${escapeHtml(part.title)}</h3>
                                             ${part.is_preview ? '<span class="v1-badge v1-badge-info">Превью</span>' : ''}
                                         </div>
@@ -225,8 +228,9 @@ function renderPartsList() {
 }
 
 function renderCourse() {
+    const view = activeView;
     const container = document.getElementById('course-content');
-    if (!container || !course) return;
+    if (!view?.isMounted || !container || !course) return;
 
     container.innerHTML = `
         <div class="fade-in">
@@ -260,14 +264,26 @@ function renderCourse() {
         </div>
     `;
 
+    const cover = container.querySelector('[data-course-cover]');
+    if (cover) {
+        const showFallback = () => {
+            cover.classList.add('hidden');
+            cover.parentElement?.querySelector('.course-detail-cover-fallback')?.classList.remove('hidden');
+        };
+        cover.addEventListener('error', showFallback, { once: true });
+        if (cover.complete && cover.naturalWidth === 0) showFallback();
+    }
+
+    setPurchasing(view, view.isPurchasing);
+
     const purchaseCourseBtn = document.getElementById('purchase-course-btn');
     if (purchaseCourseBtn) {
-        purchaseCourseBtn.addEventListener('click', () => handlePurchaseCourse(purchaseCourseBtn));
+        purchaseCourseBtn.addEventListener('click', () => handlePurchase(purchaseCourseBtn));
     }
 
     const purchaseCourseRetryBtn = document.getElementById('purchase-course-retry-btn');
     if (purchaseCourseRetryBtn) {
-        purchaseCourseRetryBtn.addEventListener('click', () => handlePurchaseCourse(purchaseCourseRetryBtn));
+        purchaseCourseRetryBtn.addEventListener('click', () => handlePurchase(purchaseCourseRetryBtn));
     }
 
     const copyCourseCommentBtn = document.getElementById('copy-course-comment-btn');
@@ -282,7 +298,7 @@ function renderCourse() {
         button.addEventListener('click', () => {
             const partId = button.dataset.partId;
             if (partId) {
-                router.navigate(`/courses/${course.id}/parts/${partId}`);
+                router.navigate(`/courses/${encodeURIComponent(view.courseId)}/parts/${encodeURIComponent(partId)}`);
             }
         });
     });
@@ -291,7 +307,7 @@ function renderCourse() {
         button.addEventListener('click', () => {
             const partId = button.dataset.partId;
             if (partId) {
-                handlePurchasePart(partId, button);
+                handlePurchase(button, partId);
             }
         });
     });
@@ -299,19 +315,22 @@ function renderCourse() {
     if (isAdmin()) {
         const addPartBtn = document.getElementById('add-part-btn');
         if (addPartBtn) {
-            addPartBtn.addEventListener('click', () => showPartModal());
+            addPartBtn.addEventListener('click', () => showPartModal(view));
         }
 
         container.querySelectorAll('.edit-part-btn').forEach((button) => {
             button.addEventListener('click', async () => {
                 const partId = button.dataset.partId;
-                if (!partId) return;
+                if (!view.isMounted || view.isSavingPart || !partId) return;
 
+                const partRequestId = ++view.partRequestId;
+                const loadId = view.loadId;
+                const isCurrent = () => view.isMounted && partRequestId === view.partRequestId && loadId === view.loadId;
                 try {
-                    const fullPart = await coursesApi.getPartContent(course.id, partId);
-                    showPartModal(fullPart);
+                    const fullPart = await coursesApi.getPartContent(view.courseId, partId);
+                    if (isCurrent()) showPartModal(view, fullPart);
                 } catch (error) {
-                    showToast(error.message || 'Не удалось загрузить раздел', 'error');
+                    if (isCurrent()) showToast(error?.message || 'Не удалось загрузить раздел', 'error');
                 }
             });
         });
@@ -320,7 +339,7 @@ function renderCourse() {
             button.addEventListener('click', () => {
                 const partId = button.dataset.partId;
                 if (partId) {
-                    deletePart(partId);
+                    deletePart(view, partId);
                 }
             });
         });
@@ -330,20 +349,7 @@ function renderCourse() {
         Prism.highlightAll();
     }
 
-    if (window.renderMathInElement) {
-        const markdownRoot = document.getElementById('course-description-markdown');
-        if (markdownRoot) {
-            renderMathInElement(markdownRoot, {
-                delimiters: [
-                    { left: '$$', right: '$$', display: true },
-                    { left: '$', right: '$', display: false },
-                    { left: '\\[', right: '\\]', display: true },
-                    { left: '\\(', right: '\\)', display: false },
-                ],
-                throwOnError: false,
-            });
-        }
-    }
+    renderMarkdownMath(document.querySelector('.markdown-content'));
 }
 
 function renderNotFound(message = 'Курс не найден') {
@@ -366,30 +372,48 @@ function renderNotFound(message = 'Курс не найден') {
     }
 }
 
-async function loadCourseData(courseId) {
+async function loadCourseData(view) {
+    if (!view.isMounted || !view.courseId) return;
+    const loadId = ++view.loadId;
+    const isCurrent = () => view.isMounted && view.loadId === loadId;
+    let loadedCourse;
+    let loadedPurchases = [];
     try {
-        course = await coursesApi.getById(courseId);
+        loadedCourse = await coursesApi.getById(view.courseId);
     } catch (error) {
-        showToast(error.message || 'Ошибка загрузки курса', 'error');
-        renderNotFound('Курс не найден');
+        if (!isCurrent()) return;
+        if (error?.status === 404 || error?.status === 403) {
+            renderNotFound(error.status === 404 ? 'Курс не найден' : 'Нет доступа к курсу');
+        } else {
+            showToast(error?.message || 'Ошибка загрузки курса', 'error');
+            renderNotFound('Ошибка загрузки курса');
+        }
         return;
     }
+    if (!isCurrent()) return;
 
     if (isAuthenticated()) {
         try {
-            purchases = await coursesApi.getMyPurchases();
+            loadedPurchases = await coursesApi.getMyPurchases();
         } catch (error) {
-            purchases = [];
-            showToast(error.message || 'Не удалось загрузить покупки', 'error');
+            if (!isCurrent()) return;
+            if (error?.status === 403) {
+                showToast('Нет доступа к истории покупок', 'warning');
+            } else if (error?.status !== 404) {
+                showToast(error?.message || 'Не удалось загрузить покупки', 'error');
+            }
         }
-    } else {
-        purchases = [];
     }
 
+    if (!isCurrent()) return;
+    course = loadedCourse;
+    purchases = loadedPurchases;
     renderCourse();
 }
 
 async function copyToClipboard(text) {
+    const view = activeView;
+    if (!view?.isMounted) return;
     if (!text) {
         showToast('Комментарий не найден', 'error');
         return;
@@ -397,8 +421,9 @@ async function copyToClipboard(text) {
 
     try {
         await navigator.clipboard.writeText(text);
-        showToast('Комментарий скопирован', 'success');
+        if (view.isMounted) showToast('Комментарий скопирован', 'success');
     } catch {
+        if (!view.isMounted) return;
         const area = document.createElement('textarea');
         area.value = text;
         document.body.appendChild(area);
@@ -415,7 +440,7 @@ function showSbpModal(sbp, onClosed) {
         return;
     }
 
-    showModal({
+    const modalId = showModal({
         title: 'Оплата через СБП',
         content: `
             <div class="v1-vstack">
@@ -437,102 +462,71 @@ function showSbpModal(sbp, onClosed) {
         },
     });
 
-    setTimeout(() => {
-        const closeBtn = document.getElementById('close-sbp-modal-btn');
-        const copyBtn = document.getElementById('copy-sbp-comment-btn');
-
-        if (closeBtn) {
-            closeBtn.addEventListener('click', closeModal);
-        }
-        if (copyBtn) {
-            copyBtn.addEventListener('click', async () => {
-                const comment = copyBtn.dataset.comment || '';
-                await copyToClipboard(comment);
-            });
-        }
-    }, 0);
+    const overlay = document.getElementById(`modal-${modalId}`);
+    overlay?.querySelector('#close-sbp-modal-btn')?.addEventListener('click', closeModal);
+    const copy = overlay?.querySelector('#copy-sbp-comment-btn');
+    copy?.addEventListener('click', () => copyToClipboard(copy.dataset.comment));
+    return modalId;
 }
 
-async function handlePurchaseCourse(button) {
+function setPurchasing(view, isPurchasing) {
+    view.isPurchasing = isPurchasing;
+    document.getElementById('course-content')?.querySelectorAll(PURCHASE_BUTTONS).forEach((button) => {
+        button.disabled = isPurchasing;
+    });
+}
+
+async function handlePurchase(button, partId = null) {
+    const view = activeView;
+    if (!view?.isMounted || view.isPurchasing || !button.isConnected) return;
     if (!isAuthenticated()) {
         await router.navigate('/login');
         return;
     }
 
-    const initialText = button ? button.innerHTML : '';
-    if (button) {
-        button.disabled = true;
-        button.textContent = 'Загрузка…';
-    }
-
+    const courseId = view.courseId;
+    const initialContent = [...button.childNodes];
+    setPurchasing(view, true);
+    button.textContent = 'Загрузка…';
+    let redirecting = false;
     try {
-        const response = await coursesApi.purchaseCourse(currentCourseId);
+        const response = partId === null
+            ? await coursesApi.purchaseCourse(courseId)
+            : await coursesApi.purchasePart(courseId, partId);
+        if (!view.isMounted) return;
 
         if (response?.confirmation_url) {
+            safeRedirect(response.confirmation_url);
+            redirecting = true;
             showToast('Переходим к оплате…', 'info');
-            window.location.href = response.confirmation_url;
             return;
         }
         if (response?.sbp) {
-            showSbpModal(response.sbp, async () => {
-                await loadCourseData(currentCourseId);
+            view.modalId = showSbpModal(response.sbp, () => {
+                if (view.isMounted) return loadCourseData(view);
             });
         } else {
-            showToast('Полный доступ открыт', 'success');
-            await loadCourseData(currentCourseId);
+            showToast(partId === null ? 'Полный доступ открыт' : 'Доступ к разделу открыт', 'success');
+            await loadCourseData(view);
         }
     } catch (error) {
-        showToast(error.message || 'Ошибка покупки курса', 'error');
+        if (view.isMounted) {
+            showToast(error?.message || (partId === null ? 'Ошибка покупки курса' : 'Ошибка покупки раздела'), 'error');
+        }
     } finally {
-        if (button) {
-            button.disabled = false;
-            button.innerHTML = initialText;
+        if (view.isMounted && !redirecting) {
+            if (button.isConnected) button.replaceChildren(...initialContent);
+            setPurchasing(view, false);
         }
     }
 }
 
-async function handlePurchasePart(partId, button) {
-    if (!isAuthenticated()) {
-        await router.navigate('/login');
-        return;
-    }
-
-    const initialText = button ? button.innerHTML : '';
-    if (button) {
-        button.disabled = true;
-        button.textContent = 'Загрузка…';
-    }
-
-    try {
-        const response = await coursesApi.purchasePart(currentCourseId, partId);
-
-        if (response?.confirmation_url) {
-            showToast('Переходим к оплате…', 'info');
-            window.location.href = response.confirmation_url;
-            return;
-        }
-        if (response?.sbp) {
-            showSbpModal(response.sbp, async () => {
-                await loadCourseData(currentCourseId);
-            });
-        } else {
-            showToast('Доступ к разделу открыт', 'success');
-            await loadCourseData(currentCourseId);
-        }
-    } catch (error) {
-        showToast(error.message || 'Ошибка покупки раздела', 'error');
-    } finally {
-        if (button) {
-            button.disabled = false;
-            button.innerHTML = initialText;
-        }
-    }
-}
-
-function showPartModal(part = null) {
+function showPartModal(view, part = null) {
+    if (!view.isMounted || view.isSavingPart) return;
+    ++view.partRequestId;
     const isEdit = Boolean(part);
 
-    showModal({
+    view.modalId = showModal({
         title: isEdit ? 'Редактировать раздел' : 'Новый раздел',
         content: `
             <form id="part-form" class="v1-form">
@@ -571,8 +565,8 @@ function showPartModal(part = null) {
             </form>
         `,
         footer: `
-            <button class="v1-btn" id="cancel-part-btn">Отмена</button>
-            <button class="v1-btn v1-btn-primary" id="save-part-btn">
+            <button class="v1-btn" id="cancel-part-btn" type="button">Отмена</button>
+            <button class="v1-btn v1-btn-primary" id="save-part-btn" type="submit">
                 <i class="fas fa-save"></i>
                 Сохранить
             </button>
@@ -580,43 +574,38 @@ function showPartModal(part = null) {
         size: 'full',
     });
 
-    setTimeout(() => {
-        const cancelBtn = document.getElementById('cancel-part-btn');
-        const saveBtn = document.getElementById('save-part-btn');
-        const contentArea = document.getElementById('part-content');
+    const overlay = document.getElementById(`modal-${view.modalId}`);
+    const form = overlay?.querySelector('#part-form');
+    const saveBtn = overlay?.querySelector('#save-part-btn');
+    overlay?.querySelector('#cancel-part-btn')?.addEventListener('click', closeModal);
+    if (!form || !saveBtn) return;
+    saveBtn.setAttribute('form', form.id);
+    form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        savePart(view, form, saveBtn, part?.id ?? null);
+    });
 
-        if (cancelBtn) {
-            cancelBtn.addEventListener('click', closeModal);
-        }
-        if (saveBtn) {
-            saveBtn.addEventListener('click', () => savePart(part?.id || null));
-        }
-        if (contentArea) {
-            contentArea.addEventListener('keydown', (event) => {
-                if (event.key === 'Tab') {
-                    event.preventDefault();
-                    const start = contentArea.selectionStart;
-                    const end = contentArea.selectionEnd;
-                    contentArea.value = `${contentArea.value.slice(0, start)}    ${contentArea.value.slice(end)}`;
-                    contentArea.selectionStart = contentArea.selectionEnd = start + 4;
-                }
-            });
-        }
-    }, 0);
+    const contentArea = form.querySelector('#part-content');
+    contentArea?.addEventListener('keydown', (event) => {
+        if (event.key !== 'Tab') return;
+        event.preventDefault();
+        const start = contentArea.selectionStart;
+        const end = contentArea.selectionEnd;
+        contentArea.value = `${contentArea.value.slice(0, start)}    ${contentArea.value.slice(end)}`;
+        contentArea.selectionStart = contentArea.selectionEnd = start + 4;
+    });
 }
 
-async function savePart(partId = null) {
-    const saveBtn = document.getElementById('save-part-btn');
-    if (!saveBtn) return;
+async function savePart(view, form, saveBtn, partId) {
+    if (!view.isMounted || view.isSavingPart || !form.isConnected) return;
 
-    const initialText = saveBtn.innerHTML;
-
-    const titleInput = document.getElementById('part-title');
-    const descriptionInput = document.getElementById('part-description');
-    const contentInput = document.getElementById('part-content');
-    const priceInput = document.getElementById('part-price');
-    const orderInput = document.getElementById('part-order');
-    const previewInput = document.getElementById('part-is-preview');
+    const initialContent = [...saveBtn.childNodes];
+    const titleInput = form.querySelector('#part-title');
+    const descriptionInput = form.querySelector('#part-description');
+    const contentInput = form.querySelector('#part-content');
+    const priceInput = form.querySelector('#part-price');
+    const orderInput = form.querySelector('#part-order');
+    const previewInput = form.querySelector('#part-is-preview');
 
     const title = titleInput?.value.trim() || '';
     if (!title) {
@@ -628,7 +617,7 @@ async function savePart(partId = null) {
     const parsedOrder = Number.parseInt(orderInput?.value || '0', 10);
 
     const payload = {
-        module_title: document.getElementById('part-module')?.value.trim() || '',
+        module_title: form.querySelector('#part-module')?.value.trim() || '',
         title,
         description: descriptionInput?.value.trim() || '',
         content: contentInput?.value || '',
@@ -637,38 +626,44 @@ async function savePart(partId = null) {
         is_preview: Boolean(previewInput?.checked),
     };
 
+    view.isSavingPart = true;
     saveBtn.disabled = true;
     saveBtn.textContent = 'Сохранение…';
 
     try {
-        if (partId) {
-            await coursesApi.updatePart(currentCourseId, partId, payload);
-            showToast('Раздел обновлён', 'success');
+        if (partId !== null) {
+            await coursesApi.updatePart(view.courseId, partId, payload);
         } else {
-            await coursesApi.createPart(currentCourseId, payload);
-            showToast('Раздел добавлен', 'success');
+            await coursesApi.createPart(view.courseId, payload);
         }
 
-        closeModal();
-        await loadCourseData(currentCourseId);
+        if (!view.isMounted) return;
+        showToast(partId === null ? 'Раздел добавлен' : 'Раздел обновлён', 'success');
+        if (form.isConnected) closeModal();
+        await loadCourseData(view);
     } catch (error) {
-        showToast(error.message || 'Ошибка сохранения раздела', 'error');
+        if (view.isMounted) showToast(error?.message || 'Ошибка сохранения раздела', 'error');
     } finally {
-        if (document.getElementById('save-part-btn')) {
+        view.isSavingPart = false;
+        if (view.isMounted && saveBtn.isConnected) {
             saveBtn.disabled = false;
-            saveBtn.innerHTML = initialText;
+            saveBtn.replaceChildren(...initialContent);
         }
     }
 }
 
-async function deletePart(partId) {
-    confirmModal('Удалить раздел?', async () => {
+function deletePart(view, partId) {
+    if (!view.isMounted || view.isSavingPart) return;
+    ++view.partRequestId;
+    view.modalId = confirmModal('Удалить раздел?', async () => {
+        if (!view.isMounted) return;
         try {
-            await coursesApi.deletePart(currentCourseId, partId);
+            await coursesApi.deletePart(view.courseId, partId);
+            if (!view.isMounted) return;
             showToast('Раздел удалён', 'success');
-            await loadCourseData(currentCourseId);
+            await loadCourseData(view);
         } catch (error) {
-            showToast(error.message || 'Ошибка удаления раздела', 'error');
+            if (view.isMounted) showToast(error?.message || 'Ошибка удаления раздела', 'error');
         }
     });
 }
@@ -684,17 +679,26 @@ export function render() {
 }
 
 export async function mount(params) {
-    currentCourseId = params?.id || null;
-    if (!currentCourseId) {
+    const view = {
+        isMounted: true, isPurchasing: false, isSavingPart: false,
+        modalId: null, courseId: params?.id, loadId: 0, partRequestId: 0,
+    };
+    activeView = view;
+    if (!view.courseId) {
         renderNotFound();
         return;
     }
 
-    await loadCourseData(currentCourseId);
+    await loadCourseData(view);
 }
 
 export function unmount() {
+    const view = activeView;
+    activeView = null;
+    if (view) {
+        view.isMounted = false;
+        if (view.modalId && document.getElementById(`modal-${view.modalId}`)) closeModal();
+    }
     course = null;
     purchases = [];
-    currentCourseId = null;
 }

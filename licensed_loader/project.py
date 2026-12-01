@@ -18,12 +18,20 @@ import logging
 import sys
 import time
 from contextlib import suppress
+from httpx import AsyncClient
 from typing import Any, Callable
 
 from . import _http, crypto
-from .exceptions import LicenseError, LicenseRevoked, LicensedLoaderError, ServerUnavailable
-from .fingerprint import hardware_fingerprint
-from .loader import LoadedPackage
+from .exceptions import (
+    DecryptionError,
+    InvalidServerResponse,
+    LicensedLoaderError,
+    LicenseError,
+    LicenseRevoked,
+    ServerUnavailable,
+)
+from .fingerprint import hardware_fingerprint as detect_hardware_fingerprint
+from .loader import LoadedPackage, _natural_name
 
 log = logging.getLogger("licensed_loader")
 
@@ -42,6 +50,7 @@ class LicensedProject:
         http_timeout: float = 10.0,
         retries: int = 3,
         verify_ssl: bool = True,
+        allow_insecure: bool = False,
         on_revoke: Callable[[], None] | None = None,
         anti_debug: bool = True,
         denial_message: str = (
@@ -51,30 +60,36 @@ class LicensedProject:
     ) -> None:
         if mode not in ("local", "remote"):
             raise ValueError("mode must be 'local' or 'remote'")
+        _http.validate_options(server_url, verify_ssl=verify_ssl, allow_insecure=allow_insecure, retries=retries)
         self.license_key = license_key
         self.server_url = server_url
         self.project_slug = project_slug
         self.mode = mode
-        self.hardware_fingerprint = hardware_fingerprint or _default_fingerprint()
+        self.hardware_fingerprint = (
+            detect_hardware_fingerprint() if hardware_fingerprint is None else hardware_fingerprint
+        )
         self.client_version = client_version
         self.revalidate_interval = revalidate_interval
         self.http_timeout = http_timeout
         self.retries = retries
         self.verify_ssl = verify_ssl
+        self.allow_insecure = allow_insecure
         self.on_revoke = on_revoke
         self.anti_debug = anti_debug
         self.denial_message = denial_message
 
         self._package: LoadedPackage | None = None
+        self._http_client: AsyncClient | None = None
+        self._close_generation = 0
         self._blocked = False
         self._revalidate_task: asyncio.Task | None = None
         self._payload_received_at: float | None = None
-        # Every module the project ships (dotted names), filled on load().
         self._project_modules: set[str] = set()
-        # Modules currently allowed for this license, refreshed by /validate.
-        # None = not known yet (never assume "disabled" without an answer).
-        self._enabled_modules: set[str] | None = None
-        self._last_validate: float = 0.0
+        self._enabled_modules: set[str] = set()
+        self._last_validate: float | None = None
+        self._revalidate_lock = asyncio.Lock()
+        self._validation_loop: asyncio.AbstractEventLoop | None = None
+        self._validation_generation = 0
         self._status: str | None = None
 
     # -- helpers ------------------------------------------------------------ #
@@ -88,6 +103,16 @@ class LicensedProject:
             "project_slug": self.project_slug,
             "hardware_fingerprint": self.hardware_fingerprint,
         }
+
+    async def _post_json(
+        self, path: str, payload: dict[str, Any], *, retries: int | None = None,
+    ) -> dict[str, Any]:
+        if self._http_client is None:
+            self._http_client = _http.new_client(self.server_url, timeout=self.http_timeout, verify_ssl=self.verify_ssl)
+        return await _http.post_json(
+            self.server_url, path, payload, retries=self.retries if retries is None else retries,
+            verify_ssl=self.verify_ssl, allow_insecure=self.allow_insecure, client=self._http_client,
+        )
 
     def _check_debugger(self) -> None:
         """Coarse anti-tamper: warn if a tracer/debugger is attached or if an
@@ -109,31 +134,44 @@ class LicensedProject:
         :class:`ServerUnavailable` if it cannot be reached.
         """
         self._guard()
+        if self.mode != "local":
+            raise LicensedLoaderError("Archive loading is only available in local mode")
+        generation = self._close_generation
         payload = dict(self._base_payload())
         payload["client_version"] = self.client_version
 
-        data = await _http.post_json(
-            self.server_url, "/api/v1/project/fetch", payload,
-            timeout=self.http_timeout, retries=self.retries, verify_ssl=self.verify_ssl,
-        )
-        self._payload_received_at = time.monotonic()
-        plaintext = crypto.decrypt_archive(data["archive"], self.license_key, self.project_slug)
-        manifest = json.loads(plaintext)
-        sources: dict[str, str] = manifest["files"]
+        data = await self._post_json("/api/v1/project/fetch", payload)
+        received_at = time.monotonic()
+        try:
+            plaintext = crypto.decrypt_archive(data["archive"], self.license_key, self.project_slug)
+            sources = json.loads(plaintext)["files"]
+            if not isinstance(sources, dict) or not all(
+                isinstance(path, str) and isinstance(source, str) for path, source in sources.items()
+            ):
+                raise TypeError("Archive files must map paths to source strings")
+        except (KeyError, TypeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise DecryptionError("Malformed project archive or manifest") from exc
 
-        if self._package is not None:
-            self._package.unload()
-        self._package = LoadedPackage(sources, guard=self._guard)
+        self._guard()
+        if generation != self._close_generation:
+            raise LicensedLoaderError("Project closed while loading the archive")
+        new_package = LoadedPackage(sources, guard=self._guard)
+        old_package, self._package = self._package, new_package
+        if old_package is not None:
+            old_package.unload()
 
-        # Remember what the project consists of, and treat everything we were
-        # just served as enabled until /validate says otherwise.
-        self._project_modules = {_dotted_name(p) for p in sources} - {""}
+        roots = new_package.top_level
+        self._project_modules = {
+            name for path in sources
+            if (name := _natural_name(path)[0]).partition(".")[0] in roots
+        }
         self._enabled_modules = set(self._project_modules)
-        self._last_validate = time.monotonic()
+        self._last_validate = None
+        self._payload_received_at = received_at
 
         self._start_revalidation()
         self._check_debugger()
-        return self._package
+        return new_package
 
     @property
     def package(self) -> LoadedPackage:
@@ -158,10 +196,7 @@ class LicensedProject:
                 "args": kwargs,
                 "client_version": self.client_version,
             })
-            data = await _http.post_json(
-                self.server_url, "/api/v1/project/execute", payload,
-                timeout=self.http_timeout, retries=self.retries, verify_ssl=self.verify_ssl,
-            )
+            data = await self._post_json("/api/v1/project/execute", payload)
             self._payload_received_at = time.monotonic()
             self._check_debugger()
             return data.get("result")
@@ -224,33 +259,48 @@ class LicensedProject:
         while not self._blocked:
             try:
                 await asyncio.sleep(self.revalidate_interval)
-                data = await _http.post_json(
-                    self.server_url, "/api/v1/project/validate", self._base_payload(),
-                    timeout=self.http_timeout, retries=1, verify_ssl=self.verify_ssl,
-                )
-                if not data.get("valid", False):
-                    self._block(data.get("status"))
-                    return
-                self._absorb_validate(data)
-            except ServerUnavailable:
-                # Transient outage must not disable a paying client — try again
-                # next cycle rather than blocking.
-                log.debug("licensed_loader: revalidation skipped (server unavailable)")
-            except LicenseError:
-                self._block()
-                return
-            except asyncio.CancelledError:
-                raise
+                await self.ensure_fresh(self.revalidate_interval)
             except Exception as exc:  # noqa: BLE001
                 log.debug("licensed_loader: revalidation error: %s", exc)
 
-    def _absorb_validate(self, data: dict[str, Any]) -> None:
-        """Apply a successful /validate response (status + allowed modules)."""
+    def _invalid_validation(self) -> bool:
         self._last_validate = time.monotonic()
-        self._status = data.get("status")
+        self._enabled_modules.clear()
+        log.warning("licensed_loader: invalid license validation response")
+        return False
+
+    async def _validate_locked(self) -> bool:
+        try:
+            data = await self._post_json("/api/v1/project/validate", self._base_payload(), retries=min(self.retries, 1))
+        except InvalidServerResponse:
+            return self._invalid_validation()
+        except ServerUnavailable:
+            log.debug("licensed_loader: revalidation skipped (server unavailable)")
+            return not self._blocked
+        except LicenseError:
+            self._block()
+            return False
+        finally:
+            self._validation_generation += 1
+
+        valid = data.get("valid")
+        status = data.get("status")
+        if valid is False:
+            self._block(status if isinstance(status, str) else None)
+            return False
+        if valid is not True:
+            return self._invalid_validation()
         modules = data.get("modules")
-        if isinstance(modules, list):
-            self._enabled_modules = {str(m) for m in modules}
+        if self.mode == "local" and (
+            not isinstance(modules, list) or not all(isinstance(name, str) and name.strip() for name in modules)
+        ):
+            return self._invalid_validation()
+
+        self._last_validate = time.monotonic()
+        self._status = status if isinstance(status, str) else None
+        if self.mode == "local":
+            self._enabled_modules = set(modules)
+        return True
 
     def _block(self, status: str | None = None) -> None:
         self._blocked = True
@@ -284,15 +334,12 @@ class LicensedProject:
     def module_allowed(self, dotted: str | None) -> bool:
         """May ``dotted`` run right now?
 
-        Returns True for anything that isn't ours (never interfere with the
-        host bot's own code) and while the allowed set is still unknown.
+        Host bot modules are outside the project's licensing checks.
         """
         if not self.owns_module(dotted):
             return True
         if self._blocked:
             return False
-        if self._enabled_modules is None:
-            return True  # no answer from the server yet — fail open
         assert dotted is not None
         if dotted in self._enabled_modules:
             return True
@@ -304,32 +351,35 @@ class LicensedProject:
         Cheap gate for per-command checks: keeps reaction to an admin toggle
         within ``max_age`` without polling the server on every interaction.
         """
-        # Independent of the background poller: that one keeps state warm,
-        # this one guarantees freshness at the moment of a check.
-        if self._blocked:
+        if self._blocked or self._is_fresh(max_age):
             return
-        if (time.monotonic() - self._last_validate) < max_age:
-            return
-        with suppress(Exception):
-            await self.revalidate_now()
+        validation = self._validation_generation
+        generation = self._close_generation
+        async with self._validation_lock():
+            if (
+                self._blocked or self._is_fresh(max_age)
+                or validation != self._validation_generation or generation != self._close_generation
+            ):
+                return
+            await self._validate_locked()
+
+    def _is_fresh(self, max_age: float) -> bool:
+        last_validate = self._last_validate
+        return last_validate is not None and time.monotonic() - last_validate < max_age
+
+    def _validation_lock(self) -> asyncio.Lock:
+        if self._validation_loop is not None and self._validation_loop.is_closed():
+            self._revalidate_lock = asyncio.Lock()
+        self._validation_loop = asyncio.get_running_loop()
+        return self._revalidate_lock
 
     async def revalidate_now(self) -> bool:
         """Force an immediate revalidation. Returns True if still valid."""
-        try:
-            data = await _http.post_json(
-                self.server_url, "/api/v1/project/validate", self._base_payload(),
-                timeout=self.http_timeout, retries=1, verify_ssl=self.verify_ssl,
-            )
-        except ServerUnavailable:
-            return not self._blocked
-        except LicenseError:
-            self._block()
-            return False
-        if not data.get("valid", False):
-            self._block(data.get("status"))
-            return False
-        self._absorb_validate(data)
-        return True
+        generation = self._close_generation
+        async with self._validation_lock():
+            if self._blocked or generation != self._close_generation:
+                return False
+            return await self._validate_locked()
 
     def attach_discord(
         self,
@@ -345,48 +395,49 @@ class LicensedProject:
         выполняются, если модуль выключен или лицензия неактивна — вместо
         этого пользователю уходит ``message``. Чужие команды не затрагиваются.
         """
-        from licensed_loader.discord_guard import attach
+        from .discord_guard import attach
 
         return attach(
             bot, self, message=message, stale_after=stale_after, on_denied=on_denied
         )
 
+    async def _close_connections(self) -> None:
+        task, self._revalidate_task = self._revalidate_task, None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        async with self._validation_lock():
+            client, self._http_client = self._http_client, None
+            if client is not None:
+                await client.aclose()
+
     async def aclose(self) -> None:
-        """Stop the revalidation loop and unload the package."""
-        if self._revalidate_task is not None:
-            self._revalidate_task.cancel()
+        """Stop revalidation, close the HTTP client, and remove Discord hooks and project modules."""
+        from .discord_guard import uninstall
+
+        self._close_generation += 1
+        try:
+            await self._close_connections()
+        finally:
             try:
-                await self._revalidate_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._revalidate_task = None
-        if self._package is not None:
-            self._package.unload()
-            self._package = None
+                uninstall(self)
+            finally:
+                package, self._package = self._package, None
+                if package is not None:
+                    package.unload()
+                self._enabled_modules.clear()
+                self._last_validate = None
 
     async def __aenter__(self) -> "LicensedProject":
         if self.mode == "local":
-            await self.load()
+            try:
+                await self.load()
+            except (Exception, asyncio.CancelledError):
+                if self._package is None:
+                    await self.aclose()
+                raise
         return self
 
     async def __aexit__(self, *exc) -> None:
         await self.aclose()
-
-
-def _default_fingerprint() -> str:
-    try:
-        return hardware_fingerprint()
-    except Exception:  # noqa: BLE001
-        return "unknown"
-
-
-def _dotted_name(relative_path: str) -> str:
-    """``economy/core.py`` -> ``economy.core``; ``economy/__init__.py`` -> ``economy``."""
-    path = relative_path.replace("\\", "/").strip("/")
-    if path.endswith("/__init__.py"):
-        return path[: -len("/__init__.py")].replace("/", ".")
-    if path == "__init__.py":
-        return ""
-    if path.endswith(".py"):
-        path = path[: -len(".py")]
-    return path.replace("/", ".").strip(".")

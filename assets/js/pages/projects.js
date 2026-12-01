@@ -5,6 +5,7 @@ import { showModal, closeModal, confirmModal } from '../components/modal.js';
 import { t } from '../i18n.js';
 
 let projects = [];
+let activeView = null;
 
 export function render() {
     return `
@@ -50,7 +51,7 @@ function renderProjects() {
     container.innerHTML = `
         <div class="v1-card-grid">
             ${projects.map(project => `
-                <article class="v1-prj fade-in" data-project-id="${project.id}">
+                <article class="v1-prj fade-in" data-project-id="${escapeHtml(project.id)}">
                     <div class="v1-prj-head">
                         <span class="v1-prj-tag"><i class="fas fa-code" aria-hidden="true"></i> JSON</span>
                         <span class="v1-prj-hash">${escapeHtml(formatDate(project.created_at))}</span>
@@ -58,15 +59,15 @@ function renderProjects() {
                     <h3 class="v1-prj-title">${escapeHtml(project.name)}</h3>
                     <p class="v1-prj-desc">${escapeHtml(project.description) || escapeHtml(t('prj_no_desc'))}</p>
                     <div class="v1-card-actions">
-                        <a href="/projects/${project.id}" class="v1-btn v1-btn-primary v1-btn-sm">
+                        <a href="/projects/${encodeURIComponent(project.id)}" class="v1-btn v1-btn-primary v1-btn-sm">
                             <i class="fas fa-eye"></i>${escapeHtml(t('open'))}
                         </a>
                         ${isAdmin() ? `
                             <div class="v1-actions">
-                                <button class="v1-icon-btn edit-project" data-id="${project.id}" title="${escapeHtml(t('common_edit') || 'Edit')}">
+                                <button class="v1-icon-btn edit-project" data-id="${escapeHtml(project.id)}" title="${escapeHtml(t('common_edit') || 'Edit')}">
                                     <i class="fas fa-edit"></i>
                                 </button>
-                                <button class="v1-icon-btn danger delete-project" data-id="${project.id}" title="${escapeHtml(t('common_delete') || 'Delete')}">
+                                <button class="v1-icon-btn danger delete-project" data-id="${escapeHtml(project.id)}" title="${escapeHtml(t('common_delete') || 'Delete')}">
                                     <i class="fas fa-trash"></i>
                                 </button>
                             </div>
@@ -82,7 +83,7 @@ function renderProjects() {
             btn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 const id = btn.dataset.id;
-                const project = projects.find(p => p.id === id);
+                const project = projects.find(p => String(p.id) === String(id));
                 if (project) showProjectModal(project);
             });
         });
@@ -98,9 +99,11 @@ function renderProjects() {
 }
 
 function showProjectModal(project = null) {
+    const view = activeView;
+    if (!view?.isMounted || view.isSaving) return;
     const isEdit = !!project;
     
-    showModal({
+    view.modalId = showModal({
         title: isEdit ? t('prj_modal_edit') : t('prj_modal_new'),
         content: `
             <form id="project-form" class="v1-form">
@@ -115,71 +118,89 @@ function showProjectModal(project = null) {
             </form>
         `,
         footer: `
-            <button class="v1-btn" data-close>${escapeHtml(t('common_cancel'))}</button>
-            <button class="v1-btn v1-btn-primary" id="save-project-btn">
+            <button class="v1-btn" type="button" data-close>${escapeHtml(t('common_cancel'))}</button>
+            <button class="v1-btn v1-btn-primary" type="submit" id="save-project-btn">
                 <i class="fas fa-save"></i>
                 ${isEdit ? escapeHtml(t('common_save')) : escapeHtml(t('common_create'))}
             </button>
         `,
     });
     
-    setTimeout(() => {
-        const closeBtn = document.querySelector('[data-close]');
-        const saveBtn = document.getElementById('save-project-btn');
-        
-        if (closeBtn) closeBtn.addEventListener('click', closeModal);
-        if (saveBtn) saveBtn.addEventListener('click', () => saveProject(project?.id));
-    }, 0);
+    const overlay = document.getElementById(`modal-${view.modalId}`);
+    const form = overlay?.querySelector('#project-form');
+    const saveBtn = overlay?.querySelector('#save-project-btn');
+    overlay?.querySelector('[data-close]')?.addEventListener('click', closeModal);
+    if (!form || !saveBtn) return;
+    saveBtn.setAttribute('form', form.id);
+    form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        saveProject(view, form, saveBtn, project?.id ?? null);
+    });
 }
 
-async function saveProject(id = null) {
-    const name = document.getElementById('project-name').value.trim();
-    const description = document.getElementById('project-description').value.trim();
+async function saveProject(view, form, saveBtn, id) {
+    if (!view.isMounted || view.isSaving || !form.isConnected) return;
+    const name = form.querySelector('#project-name').value.trim();
+    const description = form.querySelector('#project-description').value.trim();
     
     if (!name) {
         showToast(t('prj_name_required'), 'error');
         return;
     }
 
+    view.isSaving = true;
+    saveBtn.disabled = true;
     try {
-        if (id) {
+        if (id !== null) {
             await projectsApi.update(id, { name, description });
-            showToast(t('prj_updated'), 'success');
         } else {
             await projectsApi.create(name, description);
-            showToast(t('prj_created'), 'success');
         }
-        closeModal();
-        await loadProjects();
+        if (!view.isMounted) return;
+        showToast(t(id === null ? 'prj_created' : 'prj_updated'), 'success');
+        if (form.isConnected) closeModal();
+        await loadProjects(view);
     } catch (error) {
-        showToast(error.message || t('common_save_error'), 'error');
+        if (view.isMounted) showToast(error?.message || t('common_save_error'), 'error');
+    } finally {
+        view.isSaving = false;
+        if (saveBtn.isConnected) saveBtn.disabled = false;
     }
 }
 
-async function deleteProject(id) {
-    confirmModal(t('prj_confirm_delete'), async () => {
+function deleteProject(id) {
+    const view = activeView;
+    if (!view?.isMounted) return;
+    view.modalId = confirmModal(t('prj_confirm_delete'), async () => {
+        if (!view.isMounted) return;
         try {
             await projectsApi.delete(id);
+            if (!view.isMounted) return;
             showToast(t('prj_deleted'), 'success');
-            await loadProjects();
+            await loadProjects(view);
         } catch (error) {
-            showToast(error.message || t('common_delete_error'), 'error');
+            if (view.isMounted) showToast(error?.message || t('common_delete_error'), 'error');
         }
     });
 }
 
-async function loadProjects() {
+async function loadProjects(view) {
+    if (!view.isMounted) return;
+    const loadId = ++view.loadId;
     try {
-        projects = await projectsApi.getAll();
+        const data = await projectsApi.getAll();
+        if (!view.isMounted || loadId !== view.loadId) return;
+        projects = data;
         renderProjects();
     } catch (error) {
+        if (!view.isMounted || loadId !== view.loadId) return;
         const container = document.getElementById('projects-content');
         if (container) {
             container.innerHTML = `
                 <div class="v1-empty">
                     <i class="fas fa-exclamation-triangle v1-empty-icon" style="color:var(--v1-red)" aria-hidden="true"></i>
                     <div class="v1-empty-h">${escapeHtml(t('common_load_error'))}</div>
-                    <p>${escapeHtml(error.message)}</p>
+                    <p>${escapeHtml(error?.message)}</p>
                 </div>
             `;
         }
@@ -187,14 +208,21 @@ async function loadProjects() {
 }
 
 export function mount() {
-    loadProjects();
-    
+    const view = { isMounted: true, isSaving: false, loadId: 0, modalId: null };
+    activeView = view;
     const addBtn = document.getElementById('add-project-btn');
     if (addBtn) {
         addBtn.addEventListener('click', () => showProjectModal());
     }
+    return loadProjects(view);
 }
 
 export function unmount() {
+    const view = activeView;
+    activeView = null;
+    if (view) {
+        view.isMounted = false;
+        if (document.getElementById(`modal-${view.modalId}`)) closeModal();
+    }
     projects = [];
 }

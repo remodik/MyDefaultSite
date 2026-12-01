@@ -13,17 +13,16 @@ failure bursts) is handled by :mod:`licensing.security`, which can auto-suspend.
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from slowapi import Limiter
-from slowapi.util import get_remote_address
-from sqlalchemy.ext.asyncio import AsyncSession
-
+from core.limiter import client_ip as _client_ip
+from core.limiter import limiter
+from core.serialization import utc_iso_string
+from core.time import utc_now
 from database import get_session
-from licensing import crypto, service
-from licensing.models import LicLicense, LicProject
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from licensing import crypto, security, service
+from licensing.models import LicenseMode, LicLicense, LicProject
 from licensing.runtime import (
     EXEC_TIMEOUT_SECONDS,
     EntrypointError,
@@ -42,26 +41,15 @@ from licensing.schemas import (
     ValidateResponse,
 )
 from licensing.security import monitor
-from licensing import security
+from sqlalchemy.ext.asyncio import AsyncSession
 
 client_router = APIRouter(prefix="/api/v1/project", tags=["licensing-client"])
 
-limiter = Limiter(key_func=get_remote_address)
-
 REVALIDATE_AFTER_SECONDS = 15 * 60
 
-# Reasons that count as an authentication/permission failure for the
-# repeated-failures auto-suspend heuristic.
 _FAILURE_REASONS = {"fingerprint_mismatch", "entrypoint_error", "module_disabled", "bad_payload"}
 
 _GENERIC_DENY = HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied")
-
-
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
 
 
 async def _authorise(
@@ -70,7 +58,7 @@ async def _authorise(
     license_key: str,
     project_slug: str,
     fingerprint: str | None,
-    mode: str,
+    mode: LicenseMode,
     request: Request,
     entrypoint: str | None = None,
 ) -> tuple[LicLicense, LicProject]:
@@ -83,11 +71,8 @@ async def _authorise(
     key_hash = crypto.hash_license_key(license_key)
     last4 = license_key[-4:]
 
-    monitor.record_request(key_hash)
-
     license_row = await service.resolve_license(session, license_key)
     if license_row is None:
-        monitor.record_failure(key_hash)
         await service.log_access(
             session, success=False, reason="key_not_found",
             attempted_key_last4=last4, mode=mode, entrypoint=entrypoint,
@@ -96,6 +81,7 @@ async def _authorise(
         await session.commit()
         raise _GENERIC_DENY
 
+    await monitor.record_request(key_hash)
     project = await service.get_project_by_slug(session, project_slug)
     if project is None or project.id != license_row.project_id:
         await service.log_access(
@@ -107,9 +93,9 @@ async def _authorise(
         await session.commit()
         raise _GENERIC_DENY
 
-    monitor.record_fingerprint(key_hash, fingerprint)
+    await monitor.record_fingerprint(key_hash, fingerprint)
 
-    if monitor.over_rate_limit(key_hash):
+    if await monitor.over_rate_limit(key_hash):
         await service.log_access(
             session, success=False, reason="rate_limited",
             license_id=license_row.id, mode=mode, entrypoint=entrypoint,
@@ -119,13 +105,14 @@ async def _authorise(
         await session.commit()
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many requests")
 
-    # Anomaly evaluation may flip status to suspended *before* the validity check.
     await security.evaluate(session, license_row)
 
-    reason = service.validity_reason(license_row, now=datetime.now(), fingerprint=fingerprint)
+    reason = service.validity_reason(license_row, now=utc_now(), fingerprint=fingerprint)
+    if reason is None and license_row.mode != mode:
+        reason = "mode_mismatch"
     if reason is not None:
         if reason in _FAILURE_REASONS:
-            monitor.record_failure(key_hash)
+            await monitor.record_failure(key_hash)
             await security.evaluate(session, license_row)
         await service.log_access(
             session, success=False, reason=reason,
@@ -158,7 +145,7 @@ async def fetch_project(
     files = await service.get_effective_files(session, license_row)
     sources = service.decrypt_sources(files)
     manifest = json.dumps(
-        {"project_slug": project.slug, "files": sources, "generated_at": datetime.now().isoformat()},
+        {"project_slug": project.slug, "files": sources, "generated_at": utc_iso_string(utc_now())},
         ensure_ascii=False,
     ).encode("utf-8")
     envelope = crypto.encrypt_archive(manifest, body.license_key, project.slug)
@@ -217,7 +204,7 @@ async def execute_project(
 
     async def _deny(reason: str, code: int = status.HTTP_403_FORBIDDEN, detail: str = "Access denied"):
         if reason in _FAILURE_REASONS:
-            monitor.record_failure(key_hash)
+            await monitor.record_failure(key_hash)
             await security.evaluate(session, license_row)
         await service.log_access(
             session, success=False, reason=reason, license_id=license_row.id,
@@ -236,10 +223,8 @@ async def execute_project(
     except ExecutionTimeout:
         await _deny("timeout", code=status.HTTP_504_GATEWAY_TIMEOUT, detail="Execution timed out")
     except ExecutionError:
-        # A bug in the owner's own code — not a security event. Generic 500.
         await _deny("exec_error", code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Execution failed")
     except TypeError:
-        # Bad args (e.g. wrong kwargs) — treat as a bad payload.
         await _deny("bad_payload")
 
     module_dotted = body.entrypoint.rpartition(".")[0]
@@ -270,9 +255,9 @@ async def validate_license(
     ip = _client_ip(request)
     ua = request.headers.get("User-Agent", "")
     key_hash = crypto.hash_license_key(body.license_key)
-    monitor.record_request(key_hash)
-
     license_row = await service.resolve_license(session, body.license_key)
+    if license_row is not None:
+        await monitor.record_request(key_hash)
     project = await service.get_project_by_slug(session, body.project_slug)
     valid = False
     stat: str | None = None
@@ -280,17 +265,17 @@ async def validate_license(
     modules: list[str] | None = None
 
     if license_row is not None and project is not None and project.id == license_row.project_id:
-        monitor.record_fingerprint(key_hash, body.hardware_fingerprint)
+        await monitor.record_fingerprint(key_hash, body.hardware_fingerprint)
         await security.evaluate(session, license_row)
         reason = service.validity_reason(
-            license_row, now=datetime.now(), fingerprint=body.hardware_fingerprint
+            license_row, now=utc_now(), fingerprint=body.hardware_fingerprint
         )
+        if reason is None and license_row.mode is None:
+            reason = "mode_unconfigured"
         valid = reason is None
         stat = license_row.status
-        expires = license_row.expires_at.isoformat() if license_row.expires_at else None
+        expires = utc_iso_string(license_row.expires_at)
         if valid:
-            # The modules currently allowed for this license, so a running
-            # client can react to a module being toggled off mid-session.
             effective = await service.get_effective_files(session, license_row)
             modules = sorted(service.module_path_map(effective))
         await service.log_access(

@@ -1,7 +1,7 @@
 import { router } from './router.js';
 import { renderNavbar } from './components/navbar.js';
-import { API_URL, meApi } from './api.js';
-import { isAuthenticated } from './auth.js';
+import { apiFetch, meApi } from './api.js';
+import { getUser, initializeAuth } from './auth.js';
 import { applyUserAccentColor } from './utils.js';
 import { getLang, applyDom } from './i18n.js';
 
@@ -24,17 +24,25 @@ import * as termsPage from './pages/terms.js';
 import * as worksPage from './pages/works.js';
 import * as workDetailPage from './pages/work-detail.js';
 import * as donatePage from './pages/donate.js';
+import * as vaultPage from './pages/vault.js';
+import * as coursesPage from './pages/courses.js';
+import * as courseDetailPage from './pages/course-detail.js';
+import * as courseReaderPage from './pages/course-reader.js';
+import * as automutePage from './pages/automute.js';
 
-window.APP_CONFIG = {
-    ...window.APP_CONFIG,
-    API_URL: API_URL || 'http://localhost:8001'
-};
+document.addEventListener('error', (event) => {
+    const image = event.target;
+    if (!image.matches?.('img[data-course-cover]')) return;
+    image.style.display = 'none';
+    const fallback = image.nextElementSibling;
+    if (fallback) fallback.style.display = 'flex';
+}, true);
 
 router.addRoute('/', homePage);
 router.addRoute('/login', loginPage);
 router.addRoute('/register', registerPage);
 router.addRoute('/password-reset', passwordResetPage);
-router.addRoute('/services', servicesPage);
+router.addRoute('/services', servicesPage, { waitForSession: true });
 router.addRoute('/projects', projectsPage, { requireAuth: true });
 router.addRoute('/projects/:id', projectDetailPage, { requireAuth: true });
 router.addRoute('/chat', chatPage, { requireAuth: true });
@@ -43,38 +51,19 @@ router.addRoute('/settings', settingsPage, { requireAuth: true });
 router.addRoute('/contact', contactPage);
 router.addRoute('/bot', botPage);
 router.addRoute('/admin', adminPanelPage, { requireAuth: true, requireAdmin: true });
-router.addRoute('/works', worksPage);
+router.addRoute('/works', worksPage, { waitForSession: true });
 router.addRoute('/works/:slug', workDetailPage);
 router.addRoute('/donate', donatePage);
+router.addRoute('/vault', vaultPage, { requireAuth: true, requireAdmin: true });
 
 router.addRoute('/privacy', privacyPage);
 router.addRoute('/terms', termsPage);
 router.setNotFound(notFoundPage);
 
-async function registerOptionalCourseRoutes() {
-    try {
-        const [coursesPage, courseDetailPage, courseReaderPage] = await Promise.all([
-            import('./pages/courses.js'),
-            import('./pages/course-detail.js'),
-            import('./pages/course-reader.js'),
-        ]);
-
-        router.addRoute('/courses', coursesPage);
-        router.addRoute('/courses/:id', courseDetailPage);
-        router.addRoute('/courses/:courseId/parts/:partId', courseReaderPage);
-    } catch (error) {
-        console.warn('Courses pages are unavailable, skipping courses routes:', error);
-    }
-}
-
-async function registerOptionalAutomuteRoute() {
-    try {
-        const automutePage = await import('./pages/automute.js');
-        router.addRoute('/automute', automutePage);
-    } catch (error) {
-        console.warn('AutoMute page is unavailable, skipping automute route:', error);
-    }
-}
+router.addRoute('/courses', coursesPage, { waitForSession: true });
+router.addRoute('/courses/:id', courseDetailPage, { waitForSession: true });
+router.addRoute('/courses/:courseId/parts/:partId', courseReaderPage, { waitForSession: true });
+router.addRoute('/automute', automutePage, { waitForSession: true });
 
 // Статус-бар слушает это событие (см. navbar.js) — «Connected» больше
 // не нарисован в разметке намертво.
@@ -85,63 +74,47 @@ function setBackendStatus(state) {
 }
 
 async function checkBackendAwake() {
-    const banner = document.getElementById('wake-banner');
-    if (!API_URL) {
-        setBackendStatus('offline');
-        return;
-    }
-
     setBackendStatus('connecting');
-
-    const isLocal = API_URL.includes('localhost') || API_URL.includes('127.0.0.1');
-    const showTimer = banner && !isLocal
-        ? setTimeout(() => banner.classList.remove('hidden'), 2000)
-        : null;
 
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30000);
 
     try {
-        const res = await fetch(`${API_URL}/api/health`, {
+        const res = await apiFetch('/api/health', {
             method: 'GET',
             cache: 'no-store',
             signal: controller.signal,
+            expireSession: false,
         });
         setBackendStatus(res && res.ok ? 'connected' : 'offline');
     } catch {
         setBackendStatus('offline');
     } finally {
         clearTimeout(timeout);
-        if (showTimer) clearTimeout(showTimer);
-        if (banner) banner.classList.add('hidden');
     }
 }
 
-async function initApp() {
+function initApp() {
     document.documentElement.lang = getLang();
     applyDom(document);
 
-    await checkBackendAwake();
-    await Promise.all([
-        registerOptionalCourseRoutes(),
-        registerOptionalAutomuteRoute(),
-    ]);
     renderNavbar();
-    await syncUserAccentColor();
-    router.init();
+    router.init(initializeAuth());
+    void checkBackendAwake();
 }
 
 async function syncUserAccentColor() {
-    if (!isAuthenticated()) {
+    const user = getUser();
+    if (!user) {
         applyUserAccentColor(null);
         return;
     }
 
     try {
         const profile = await meApi.getProfile();
-        applyUserAccentColor(profile?.accent_color || null);
+        if (getUser() === user) applyUserAccentColor(profile?.accent_color || null);
     } catch {
-        applyUserAccentColor(null);
+        if (getUser() === user) applyUserAccentColor(null);
     }
 }
 
@@ -151,7 +124,7 @@ window.addEventListener('auth-changed', () => {
 
 window.addEventListener('lang-changed', () => {
     applyDom(document);
-    const path = window.location.pathname + window.location.search;
+    const path = window.location.pathname + window.location.search + window.location.hash;
     router.navigate(path, true);
 });
 

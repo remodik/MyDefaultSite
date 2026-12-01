@@ -28,7 +28,6 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-# --- shared contract with licensed_loader (DO NOT change without bumping v) ---
 TRANSPORT_VERSION = 1
 TRANSPORT_INFO_PREFIX = b"licensed-loader.transport.v1:"
 KEY_LEN = 32  # AES-256

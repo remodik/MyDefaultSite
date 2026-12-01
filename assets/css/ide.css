@@ -2192,6 +2192,31 @@ textarea.v1-input {
 .v1-project-tree .v1-card-h h2 { margin: 0; font: inherit; }
 #file-list { min-height: 80px; }
 
+#dd-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 998;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    background: rgba(0,122,204,.15);
+    backdrop-filter: blur(2px);
+    border: 3px dashed var(--v1-accent);
+    pointer-events: none;
+}
+
+#dd-overlay .fa-cloud-upload-alt { font-size: 52px; color: var(--v1-accent); }
+#dd-overlay-label { font-size: 18px; font-weight: 700; color: var(--v1-fg); }
+.dd-overlay-hint { font-size: 12px; color: var(--v1-fg-dim); }
+
+.dd-folder-highlight > .file-tree-item-content {
+    background: rgba(0,122,204,.25) !important;
+    outline: 2px dashed var(--v1-accent);
+    outline-offset: -2px;
+}
+
 .v1-file-viewer {
     min-height: 400px;
     overflow: hidden;

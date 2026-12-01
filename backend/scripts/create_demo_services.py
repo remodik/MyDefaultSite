@@ -1,14 +1,14 @@
 import asyncio
 import sys
 import uuid
-from datetime import datetime
 from pathlib import Path
+
+from core.time import utc_now
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from database import Service, async_session_factory
 from sqlalchemy import select
-
-from database import Service, async_session_factory, init_models
 
 DEMO_SERVICES = [
     {
@@ -47,7 +47,6 @@ DEMO_SERVICES = [
 
 
 async def create_demo_services():
-    await init_models()
     
     async with async_session_factory() as session:
         result = await session.execute(select(Service))
@@ -66,8 +65,8 @@ async def create_demo_services():
                 estimated_time=service_data["estimated_time"],
                 payment_methods=service_data["payment_methods"],
                 frameworks=service_data["frameworks"],
-                created_at=datetime.now(),
-                updated_at=datetime.now(),
+                created_at=utc_now(),
+                updated_at=utc_now(),
             )
             session.add(service)
         

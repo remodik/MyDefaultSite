@@ -1,8 +1,7 @@
 import { t } from '../i18n.js';
-import { escapeHtml, showToast } from '../utils.js';
+import { escapeHtml, safeRedirect, showToast } from '../utils.js';
 import { donateApi } from '../api.js';
 
-// Telegram — реальный запасной способ договориться (реквизиты/счёт).
 const TELEGRAM_URL = 'https://t.me/remod3';
 
 const PRESETS = [100, 250, 500, 1000, 2000, 5000];
@@ -11,6 +10,7 @@ const MIN_AMOUNT = 10;
 const MAX_AMOUNT = 300000;
 
 let restoreTitle = null;
+let activeView = null;
 
 export function render() {
     const presetsHtml = PRESETS.map(v => `
@@ -108,10 +108,12 @@ export function render() {
 }
 
 function currentAmount() {
-    const custom = document.getElementById('donate-custom')?.value.trim();
-    if (custom) return parseInt(custom, 10);
-    const active = document.querySelector('.v1-amount.active');
-    return active ? parseInt(active.dataset.amount, 10) : DEFAULT_AMOUNT;
+    const input = document.getElementById('donate-custom');
+    if (input?.validity.badInput) return NaN;
+    const custom = input?.value;
+    if (custom) return /^\d+$/.test(custom) ? Number(custom) : NaN;
+    const active = document.querySelector('#donate-presets .v1-amount.active');
+    return active ? Number(active.dataset.amount) : DEFAULT_AMOUNT;
 }
 
 function syncPayLabel() {
@@ -121,12 +123,15 @@ function syncPayLabel() {
 }
 
 export function mount() {
+    const view = { isMounted: true, isPurchasing: false };
+    activeView = view;
     restoreTitle = document.title;
     document.title = `remod3 — ${t('page_donate_title')}`;
 
     // Возврат с ЮKassa: ?thanks=1
     if (new URLSearchParams(window.location.search).get('thanks') === '1') {
         showToast(t('donate_thanks_toast'), 'success');
+        window.history.replaceState({}, '', window.location.pathname);
     }
 
     const presets = document.getElementById('donate-presets');
@@ -143,13 +148,15 @@ export function mount() {
     });
 
     custom?.addEventListener('input', () => {
-        if (custom.value.trim()) {
-            presets?.querySelectorAll('.v1-amount').forEach(b => b.classList.remove('active'));
-        }
+        const useDefault = !custom.value && !custom.validity.badInput;
+        presets?.querySelectorAll('.v1-amount').forEach((btn) => {
+            btn.classList.toggle('active', useDefault && Number(btn.dataset.amount) === DEFAULT_AMOUNT);
+        });
         syncPayLabel();
     });
 
     payBtn?.addEventListener('click', async () => {
+        if (!view.isMounted || view.isPurchasing) return;
         const amount = currentAmount();
         if (!Number.isFinite(amount) || amount < MIN_AMOUNT || amount > MAX_AMOUNT) {
             showToast(t('donate_amount_invalid'), 'error');
@@ -157,21 +164,25 @@ export function mount() {
         }
 
         const message = document.getElementById('donate-message')?.value.trim() || null;
-        const initial = payBtn.innerHTML;
+        const initial = [...payBtn.childNodes];
+        view.isPurchasing = true;
         payBtn.disabled = true;
         payBtn.textContent = t('loading');
 
         try {
             const { confirmation_url } = await donateApi.create(amount, message);
+            if (!view.isMounted) return;
             if (confirmation_url) {
-                window.location.href = confirmation_url;
+                safeRedirect(confirmation_url);
                 return;
             }
-            throw new Error('no confirmation_url');
+            throw new Error(t('donate_pay_error'));
         } catch (error) {
+            if (!view.isMounted) return;
             showToast(error?.message || t('donate_pay_error'), 'error');
+            view.isPurchasing = false;
             payBtn.disabled = false;
-            payBtn.innerHTML = initial;
+            payBtn.replaceChildren(...initial);
         }
     });
 
@@ -179,6 +190,8 @@ export function mount() {
 }
 
 export function unmount() {
+    if (activeView) activeView.isMounted = false;
+    activeView = null;
     if (restoreTitle !== null) {
         document.title = restoreTitle;
         restoreTitle = null;

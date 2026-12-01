@@ -47,6 +47,9 @@ self-contained `.py`** for them with the builder. It bakes in their
 `licensed_loader` runtime — so the client only needs
 `pip install httpx cryptography` and one file.
 
+The embedded runtime loads under a private package name, independently of any
+`licensed_loader` installed next to the bot.
+
 Pick the type that matches how they'll use it:
 
 ```bash
@@ -96,6 +99,7 @@ Both sync (py-cord) and async (discord.py 2.x) `setup` are supported.
 | `--revalidate` | `900` | Интервал перепроверки лицензии, сек. `0` — выключить. |
 | `--no-embed` | — | Не встраивать рантайм (клиенту понадобится `pip install licensed_loader`). |
 | `--no-fingerprint` | — | Не отправлять hardware fingerprint. |
+| `--allow-insecure` | — | Разрешить HTTP вне `localhost` и `127.0.0.1` для локальной разработки. |
 | `--deny-message` | «⛔ Модуль недоступен: требуется оплата…» | Что ответит бот на команду выключенного модуля. |
 | `--stale-after` | `60` | Через сколько секунд перепроверять лицензию при вызове команды — задержка реакции на переключатель в панели. |
 | `--no-guard` | — | Не блокировать команды выключенных модулей. |
@@ -130,11 +134,13 @@ callback компонента напрямую из `View`. Поэтому бе�
 
 Как расширение понимает, что блокировать: у каждого callback'а есть
 `__module__`, а загрузчик монтирует файлы проекта под их натуральными именами —
-значит команда или `View` из `premium.py` видна как модуль `premium`. **Команды
-и кнопки самого бота (не из проекта) проверка не трогает.**
+значит команда из `premium.py` видна как модуль `premium`. Гард разворачивает
+`functools.partial` и декораторы с `__wrapped__`. Он также запоминает модуль,
+который создал обычный экземпляр `View` или `Modal`.
 
-Поддерживаются disnake, py-cord и discord.py 2.x. Если нужен свой ответ вместо
-текста:
+Поддерживаются disnake, py-cord и discord.py 2.x. При ручном подключении
+установите гард до импорта и запуска кода проекта. Свой ответ можно передать
+через `on_denied`.
 
 ```python
 project.attach_discord(bot, on_denied=lambda target, module: target.send(
@@ -148,8 +154,8 @@ project.status                       # 'active' / 'suspended' / 'revoked'
 project.module_allowed("premium")    # False, если выключен
 ```
 
-> Встроенный рантайм монтируется в память (на диск ничего не пишется). Если
-> `licensed_loader` уже установлен в окружении клиента, используется он.
+При `await project.aclose()` проверки этого проекта снимаются. Общие методы
+Discord восстанавливаются после закрытия последнего проекта с гардом.
 
 Всё, что ниже, — ручная интеграция, если вы не хотите пользоваться билдером.
 
@@ -176,6 +182,9 @@ the project's own files work exactly as in a normal package
 (`from economy.helpers import bonus`), because the files are mounted under their
 natural package names.
 
+The host's import finders take priority. Give each licensed project a distinct
+top-level package name if several projects run in the same bot.
+
 You can also resolve by dotted path:
 
 ```python
@@ -184,6 +193,9 @@ reward = core.calculate_reward(user_id=123)
 ```
 
 ## Quickstart — Mode B (code runs on the server)
+
+In the uploaded `core.py`, declare `__exported__ = ("calculate_reward",)`
+to allow remote calls to the public function defined in that module.
 
 ```python
 project = LicensedProject(
@@ -256,6 +268,9 @@ Notes:
   blocks further use (`LicenseRevoked` on the next access) and calls your
   `on_revoke` callback — no restart needed. Transient server outages are
   tolerated (it retries next cycle rather than locking out a paying client).
+  Local projects deny module access when validation returns an invalid module
+  list. Call `await project.aclose()` (or use `async with`) to close the HTTP pool
+  and unload the project.
 - **Memory-only.** Decrypted code is never written to disk.
 
 ---
@@ -265,14 +280,27 @@ Notes:
 | Argument | Default | Meaning |
 |---|---|---|
 | `mode` | `"local"` | `"local"` (Mode A) or `"remote"` (Mode B). |
-| `hardware_fingerprint` | auto | Machine binding. Auto-derived from platform + MAC; pass your own to override. |
+| `hardware_fingerprint` | auto | Machine binding. Pass an explicit fingerprint to override automatic detection. |
 | `client_version` | `None` | Reported to the server / access logs. |
 | `revalidate_interval` | `900` | Seconds between background revalidations. `0` disables. |
 | `http_timeout` | `10.0` | Per-request timeout (seconds). |
 | `retries` | `3` | Retries for transient failures (network, 5xx, 429). |
-| `verify_ssl` | `True` | TLS verification. Keep `True` in production. |
+| `verify_ssl` | `True` | TLS certificate verification. Disabling it requires `allow_insecure=True`. |
+| `allow_insecure` | `False` | Development opt-in for non-loopback HTTP or disabled certificate verification. HTTP is allowed by default on `localhost` and `127.0.0.1`. |
 | `on_revoke` | `None` | Callback invoked when revalidation detects a revoke. |
 | `anti_debug` | `True` | Coarse tamper hint (logs a warning if a tracer is attached or an unusually long pause occurs between fetch and first use). Not a security boundary. |
+
+### Stable machine ID
+
+For containers, configure a distinct persistent `LICENSE_MACHINE_ID` per
+installation, or mount a file with that value and set `LICENSE_MACHINE_ID_FILE`
+to its path. Automatic detection otherwise uses the Linux machine-id, Windows
+MachineGuid or macOS IOPlatformUUID when available, with a unicast MAC as a
+fallback. If every stable source is absent, configuration is required.
+
+Existing hardware-bound licenses keep their saved fingerprint. To use one
+with the updated loader, pass its previous value as `hardware_fingerprint` or
+reissue the license with the new fingerprint.
 
 ### Errors
 

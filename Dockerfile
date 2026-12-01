@@ -1,11 +1,25 @@
-FROM python:3.12-slim
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
+FROM docker.io/library/python:3.12-slim
 
 WORKDIR /app
 
-COPY backend/requirements.txt backend/requirements.txt
-RUN python -m pip install --upgrade pip \
-    && python -m pip install --no-cache-dir -r backend/requirements.txt
+COPY --from=uv /uv /usr/local/bin/uv
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project --no-cache --python /usr/local/bin/python
 
-COPY backend backend
+COPY backend/ backend/
+COPY alembic/ alembic/
+COPY alembic.ini ./
 
-CMD python -m uvicorn backend.server:app --host 0.0.0.0 --port $PORT
+RUN groupadd --system appuser \
+    && useradd --system --gid appuser --create-home appuser \
+    && install -d -o appuser -g appuser /app/backend/data /app/uploads
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app/backend" \
+    PYTHONUNBUFFERED=1 \
+    DATABASE_URL="sqlite+aiosqlite:////app/backend/data/projects.db"
+
+USER appuser
+EXPOSE 8000
+CMD ["sh", "-c", "alembic current --check-heads && exec python -m server"]

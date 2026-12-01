@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Literal
 
 from automute.utils import is_valid_plan
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _Strict(BaseModel):
@@ -71,7 +72,8 @@ class AutoMuteLogsListResponse(_Strict):
     total: int
 
 
-class ModLogSubmitRequest(BaseModel):
+class ModLogSubmitRequest(_Strict):
+    signature_version: Literal[2]
     hwid: str = Field(..., min_length=8, max_length=256)
     server_address: str | None = Field(None, max_length=255)
     player_name: str = Field(..., min_length=1, max_length=64)
@@ -83,6 +85,7 @@ class ModLogSubmitRequest(BaseModel):
 
 
 class ModLogSubmitResponse(_Strict):
+    signature_version: Literal[2]
     success: bool
     log_id: int | None = None
     message: str | None = None

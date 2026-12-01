@@ -101,10 +101,26 @@ if (typeof window !== "undefined") {
   window.addEventListener("route-changed", clearToasts);
 }
 
-export function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
+const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => HTML_ENTITIES[character]);
+}
+
+export function safeRedirect(url) {
+  const errorMessage = 'Недопустимая ссылка на оплату';
+  if (typeof url !== 'string' || !url.trim()) throw new Error(errorMessage);
+
+  let target;
+  try {
+    target = new URL(url, window.location.origin);
+  } catch {
+    throw new Error(errorMessage);
+  }
+  if (target.protocol !== 'https:' && !(target.protocol === 'http:' && target.hostname === 'localhost')) {
+    throw new Error(errorMessage);
+  }
+  window.location.href = target.href;
 }
 
 export function applyUserAccentColor(accentColor) {
@@ -202,51 +218,45 @@ export function getPrismLanguage(fileType) {
   return languages[fileType] || "plaintext";
 }
 
-export function renderMarkdown(content) {
-  if (!window.marked) return escapeHtml(content);
+export function renderMarkdown(content, { escapeMarkup = false } = {}) {
+  const text = String(content ?? '');
+  const purifier = window.DOMPurify;
+  if (!purifier?.sanitize || purifier.isSupported === false) {
+    console.error('DOMPurify unavailable. Rendering Markdown as text.');
+    return escapeHtml(text);
+  }
+  if (!window.marked?.parse) return escapeHtml(text);
 
-  marked.setOptions({
-    breaks: true,
-    gfm: true,
-    headerIds: true,
-    highlight: function (code, lang) {
-      if (window.Prism && lang && Prism.languages[lang]) {
-        try {
-          return Prism.highlight(code, Prism.languages[lang], lang);
-        } catch (e) {
-          console.error("Prism highlight error:", e);
-        }
-      }
-      return escapeHtml(code);
-    },
+  try {
+    const html = window.marked.parse(escapeMarkup ? escapeHtml(text) : text, { breaks: true, gfm: true });
+    return purifier.sanitize(html, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'button', 'select'],
+      FORBID_ATTR: ['style'],
+      ...(escapeMarkup && {
+        ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel):|[^:/?#]*(?:[/?#]|$))/i,
+      }),
+    });
+  } catch (error) {
+    console.error('Markdown rendering failed.', error);
+    return escapeHtml(text);
+  }
+}
+
+export function renderMarkdownMath(root) {
+  if (!root || !window.renderMathInElement) return;
+  window.renderMathInElement(root, {
+    delimiters: [
+      { left: '$$', right: '$$', display: true },
+      { left: '$', right: '$', display: false },
+      { left: '\\[', right: '\\]', display: true },
+      { left: '\\(', right: '\\)', display: false },
+    ],
+    throwOnError: false,
+    trust: false,
+    maxExpand: 1000,
+    maxSize: 50,
   });
-
-  let html = marked.parse(content);
-
-  if (window.DOMPurify) {
-    html = window.DOMPurify.sanitize(html, {
-      // marked не убирает javascript:/data: в href/src сам по себе — санитайзер
-      // режет любой протокол вне безопасного списка (в т.ч. атаки через markdown-ссылки).
-      ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto|tel):|[^a-z]|[a-z+.-]+(?:[^a-z+.:-]|$))/i,
-    });
-  }
-
-  if (window.katex && window.renderMathInElement) {
-    const tempDiv = document.createElement("div");
-    tempDiv.innerHTML = html;
-    renderMathInElement(tempDiv, {
-      delimiters: [
-        { left: "$$", right: "$$", display: true },
-        { left: "$", right: "$", display: false },
-        { left: "\\[", right: "\\]", display: true },
-        { left: "\\(", right: "\\)", display: false },
-      ],
-      throwOnError: false,
-    });
-    html = tempDiv.innerHTML;
-  }
-
-  return html;
 }
 
 export function getFileTypeFromName(name) {

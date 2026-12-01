@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text
-from sqlalchemy.orm import Mapped, mapped_column
-
+from core.time import UTCDateTime, utc_now
 from database import Base
+from sqlalchemy import ForeignKey, Index, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
 
 
 class AutoMutePurchase(Base):
@@ -27,8 +27,8 @@ class AutoMutePurchase(Base):
     license_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("licenses.id", ondelete="SET NULL"), nullable=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
 class AutoMuteLog(Base):
@@ -54,4 +54,4 @@ class AutoMuteLog(Base):
     command: Mapped[str | None] = mapped_column(Text, nullable=True)
     triggered_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     screenshot_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    triggered_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    triggered_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utc_now, nullable=False)

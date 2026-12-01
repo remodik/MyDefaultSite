@@ -1,27 +1,35 @@
-"""Execution sandbox for Mode B (remote execution).
-
-The code executed here is the **site owner's own** code, run on behalf of a
-client — so the goal is resource containment (timeouts, not crashing the
-server, keeping projects isolated from one another), *not* defending against
-hostile code. That is why the default executor is a simple thread with a
-timeout.
-
->>> SECURITY NOTE <<<
-`ThreadExecutor` cannot forcibly kill a runaway thread (Python has no safe
-thread-kill); on timeout it abandons the thread and returns an error. It also
-provides no memory/CPU isolation. For production use with sensitive data or
-untrusted project code, swap in `ProcessExecutor` (POSIX only; adds a hard
-kill and `resource` limits) or a container/worker-pool with seccomp. The
-`Executor` protocol below exists precisely so that swap is a one-line change.
-"""
+"""Run trusted Mode B project code in a resource-limited worker process."""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
+import math
 import os
-import queue
-import threading
+import pickle
+import signal
+import subprocess
+import sys
+import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Protocol
+
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+_TERMINATION_GRACE = 0.2
+_WORKER_CODE = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from licensing.executor import _apply_linux_limits, _worker_main
+
+if sys.platform == "linux":
+    _apply_linux_limits(int(sys.argv[2]), int(sys.argv[3]) if sys.argv[3] else None)
+_worker_main()
+"""
 
 
 class ExecutionTimeout(Exception):
@@ -29,11 +37,15 @@ class ExecutionTimeout(Exception):
 
 
 class ExecutionError(Exception):
-    """Wraps an exception raised inside the executed function."""
+    """An execution or worker failure."""
 
     def __init__(self, message: str, original: BaseException | None = None) -> None:
         super().__init__(message)
         self.original = original
+
+
+class EntrypointError(Exception):
+    """Malformed or unauthorized project entrypoint."""
 
 
 @dataclass
@@ -44,91 +56,169 @@ class ExecutionResult:
 class Executor(Protocol):
     def run(self, func: Callable[[], Any], timeout: float) -> ExecutionResult: ...
 
-
-class ThreadExecutor:
-    """Run ``func`` in a daemon thread, giving up after ``timeout`` seconds.
-
-    Simplified sandbox — see the module docstring's security note.
-    """
-
-    def run(self, func: Callable[[], Any], timeout: float) -> ExecutionResult:
-        result_q: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=1)
-
-        def target() -> None:
-            try:
-                result_q.put(("ok", func()))
-            except BaseException as exc:  # noqa: BLE001 - report everything back
-                result_q.put(("err", exc))
-
-        thread = threading.Thread(target=target, daemon=True, name="lic-exec")
-        thread.start()
-        thread.join(timeout)
-        if thread.is_alive():
-            # The thread is abandoned (cannot be force-killed); it will finish
-            # or leak. This is the documented limitation of the simple sandbox.
-            raise ExecutionTimeout(f"Execution exceeded {timeout:.1f}s")
-        kind, payload = result_q.get_nowait()
-        if kind == "err":
-            # Re-raise the original exception so the caller can classify by type
-            # (e.g. tell an unknown entrypoint apart from a bug in owner code).
-            raise payload
-        return ExecutionResult(payload)
+    async def run_async(self, func: Callable[[], Any], timeout: float) -> ExecutionResult: ...
 
 
 class ProcessExecutor:
-    """POSIX-only hardened executor: separate process + hard kill + rlimits.
-
-    Not used by default (Windows dev boxes lack ``resource``/``fork``). Kept as
-    a drop-in for production. The callable and its return value must be
-    picklable, which holds for the JSON-in/JSON-out entrypoint contract.
-    """
+    """Run a picklable callable with a JSON-serialisable result in a fresh process."""
 
     def __init__(self, memory_mb: int | None = 256) -> None:
         self._memory_mb = memory_mb
 
     def run(self, func: Callable[[], Any], timeout: float) -> ExecutionResult:
-        import multiprocessing as mp
+        return asyncio.run(self.run_async(func, timeout))
 
-        if os.name != "posix":  # pragma: no cover - guarded by caller
-            raise RuntimeError("ProcessExecutor requires a POSIX platform")
+    async def run_async(self, func: Callable[[], Any], timeout: float) -> ExecutionResult:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ExecutionTimeout("Execution requires a positive finite timeout")
+        try:
+            request = pickle.dumps(func)
+        except (pickle.PicklingError, AttributeError, TypeError) as exc:
+            raise ExecutionError("Worker callable is not serialisable", exc) from exc
+        return await self._run_worker(request, timeout)
 
-        ctx = mp.get_context("fork")
-        parent_conn, child_conn = ctx.Pipe(duplex=False)
-        proc = ctx.Process(
-            target=_process_target,
-            args=(child_conn, func, self._memory_mb),
-            daemon=True,
-        )
-        proc.start()
-        proc.join(timeout)
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(1.0)
-            if proc.is_alive():
-                proc.kill()
-            raise ExecutionTimeout(f"Execution exceeded {timeout:.1f}s")
-        if not parent_conn.poll():
-            raise ExecutionError("Worker exited without producing a result")
-        kind, payload = parent_conn.recv()
-        if kind == "err":
-            raise ExecutionError(str(payload))
-        return ExecutionResult(payload)
+    async def _run_worker(self, request: bytes, timeout: float) -> ExecutionResult:
+        with tempfile.TemporaryDirectory(prefix="lic-exec-") as cwd, tempfile.TemporaryFile(dir=cwd) as output:
+            env = {"TMPDIR": cwd}
+            if os.name == "nt":
+                env.update(TEMP=cwd, TMP=cwd)
+                if "SYSTEMROOT" in os.environ:
+                    env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable, "-I", "-B", "-c", _WORKER_CODE, str(_BACKEND_DIR),
+                    str(math.ceil(timeout) + 1), "" if self._memory_mb is None else str(self._memory_mb),
+                    cwd=cwd,
+                    env=env,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=output,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    close_fds=True,
+                    start_new_session=os.name == "posix",
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ExecutionError("Could not start execution worker", exc) from exc
+
+            try:
+                await asyncio.wait_for(process.communicate(request), timeout)
+            except TimeoutError as exc:
+                raise ExecutionTimeout(f"Execution exceeded {timeout:.1f}s") from exc
+            finally:
+                await _stop_worker(process)
+
+            if process.returncode != 0:
+                raise ExecutionError(f"Worker exited with status {process.returncode}")
+
+            output.seek(0)
+            response = output.read(_MAX_OUTPUT_BYTES + 1)
+
+        if len(response) > _MAX_OUTPUT_BYTES:
+            raise ExecutionError("Worker result exceeded the output limit")
+        try:
+            kind, value = json.loads(response)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ExecutionError("Worker returned an invalid result", exc) from exc
+        if kind == "ok":
+            return ExecutionResult(value)
+        if kind == "entrypoint":
+            raise EntrypointError(value)
+        if kind == "error":
+            raise ExecutionError(value)
+        raise ExecutionError("Worker returned an unknown result type")
 
 
-def _process_target(conn, func: Callable[[], Any], memory_mb: int | None) -> None:  # pragma: no cover
+def _apply_linux_limits(cpu_seconds: int, memory_mb: int | None) -> None:
+    import resource
+
+    requested = [
+        (resource.RLIMIT_CPU, cpu_seconds),
+        (resource.RLIMIT_FSIZE, _MAX_OUTPUT_BYTES),
+        (resource.RLIMIT_NOFILE, 64),
+        (resource.RLIMIT_CORE, 0),
+    ]
+    if memory_mb is not None:
+        requested.append((resource.RLIMIT_AS, memory_mb * 1024 * 1024))
+
+    for kind, limit in requested:
+        inherited = [cap for cap in resource.getrlimit(kind) if cap != resource.RLIM_INFINITY]
+        limit = min([limit, *inherited])
+        resource.setrlimit(kind, (limit, limit))
+
+
+def _signal_worker(process: asyncio.subprocess.Process, *, force: bool) -> None:
+    with suppress(ProcessLookupError):
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL if force else signal.SIGTERM)
+        elif process.returncode is None:
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+
+
+async def _stop_worker(process: asyncio.subprocess.Process) -> None:
     try:
-        if memory_mb is not None:
-            import resource
-
-            limit = memory_mb * 1024 * 1024
-            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-        conn.send(("ok", func()))
-    except BaseException as exc:  # noqa: BLE001
-        conn.send(("err", f"{exc.__class__.__name__}: {exc}"))
+        if process.returncode is None:
+            _signal_worker(process, force=False)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), _TERMINATION_GRACE)
     finally:
-        conn.close()
+        _signal_worker(process, force=True)
+        await process.wait()
+
+
+def invoke_project(sources: dict[str, str], module_name: str, attr: str, args: dict[str, Any]) -> Any:
+    from licensing.virtual_package import VirtualPackage
+
+    entrypoint = f"{module_name}.{attr}"
+    if not attr.isidentifier() or attr.startswith("_"):
+        raise EntrypointError(f"Unknown entrypoint: {entrypoint}")
+
+    with VirtualPackage(sources) as package:
+        try:
+            module = package.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == module_name:
+                raise EntrypointError(f"Unknown entrypoint: {entrypoint}") from exc
+            raise
+        if not package.owns_module(module_name, module):
+            raise EntrypointError(f"Unknown entrypoint: {entrypoint}")
+
+        namespace = vars(module)
+        exports = namespace.get("__exported__")
+        if type(exports) not in (tuple, list, set, frozenset) or not any(
+            type(name) is str and name == attr for name in exports
+        ):
+            raise EntrypointError(f"Unknown entrypoint: {entrypoint}")
+
+        func = namespace.get(attr)
+        if not inspect.isfunction(func) or func.__module__ != module.__name__:
+            raise EntrypointError(f"Unknown entrypoint: {entrypoint}")
+        result = func(**args)
+        if inspect.isawaitable(result):
+
+            async def resolve() -> Any:
+                return await result
+
+            return asyncio.run(resolve())
+        return result
+
+
+def _worker_main() -> None:
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as protocol, open(os.devnull, "wb") as discard:
+        os.dup2(discard.fileno(), sys.stdout.fileno())
+        try:
+            func = pickle.load(sys.stdin.buffer)
+            result = json.dumps(["ok", func()])
+        except EntrypointError as exc:
+            result = json.dumps(["entrypoint", str(exc)])
+        except Exception as exc:
+            result = json.dumps(["error", str(exc) or exc.__class__.__name__])
+        protocol.write(result.encode("utf-8"))
+
+
+ThreadExecutor = ProcessExecutor
 
 
 def default_executor() -> Executor:
-    """The executor used by the runtime. Thread-based for portability."""
-    return ThreadExecutor()
+    return ProcessExecutor()

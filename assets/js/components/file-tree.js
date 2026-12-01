@@ -1,8 +1,3 @@
-import {
-  FileTree,
-  prepareFileTreeInput,
-  themeToTreeStyles,
-} from "@pierre/trees";
 import { filesApi, projectsApi } from "../api.js";
 import { escapeHtml, getFileTypeFromName, showToast } from "../utils.js";
 import { t } from "../i18n.js";
@@ -16,8 +11,13 @@ let currentContainerId = null;
 let currentProjectId = null;
 let onSelectCb = null;
 let selectedItem = null;
+let treeLibrary;
+let treeHost;
+let renderId = 0;
+let viewId = 0;
+let nameModalId = null;
 
-const TREE_THEME = {
+const treeTheme = (themeToTreeStyles) => ({
   ...themeToTreeStyles({
     type: "dark",
     bg: "#3a3d44",
@@ -31,7 +31,27 @@ const TREE_THEME = {
     },
   }),
   "--trees-theme-input-bg": "#43464e",
-};
+});
+
+function unmountTree() {
+  treeHost?.removeEventListener("contextmenu", onTreeContextMenu);
+  tree?.unmount();
+  tree = null;
+  treeHost = null;
+}
+
+export function destroyFileTree() {
+  ++renderId;
+  ++viewId;
+  if (nameModalId && document.getElementById(`modal-${nameModalId}`)) closeModal();
+  closeTreeContextMenu();
+  unmountTree();
+  currentFiles = [];
+  currentContainerId = null;
+  currentProjectId = null;
+  onSelectCb = null;
+  selectedItem = null;
+}
 
 // ---- Преобразование данных --------------------------------------------------
 
@@ -91,7 +111,8 @@ function captureExpandedPaths() {
 const emptyMarkup = () =>
   `<div class="v1-empty"><i class="fas fa-folder-open v1-empty-icon" aria-hidden="true"></i><p>${escapeHtml(t("ft_empty"))}</p></div>`;
 
-export function renderFileTree(files, containerId, onSelect, projectId) {
+export async function renderFileTree(files, containerId, onSelect, projectId) {
+  const requestId = ++renderId;
   const host = document.getElementById(containerId);
   if (!host) return;
 
@@ -111,10 +132,7 @@ export function renderFileTree(files, containerId, onSelect, projectId) {
     if (newPaths.length) {
       tree.resetPaths(newPaths, { initialExpandedPaths: keepExpanded });
     } else {
-      try {
-        tree.unmount();
-      } catch {}
-      tree = null;
+      unmountTree();
       host.innerHTML = emptyMarkup();
     }
     return;
@@ -124,12 +142,7 @@ export function renderFileTree(files, containerId, onSelect, projectId) {
   if (tree && projectId === currentProjectId) {
     preservedExpansion = captureExpandedPaths();
   }
-  if (tree) {
-    try {
-      tree.unmount();
-    } catch {}
-    tree = null;
-  }
+  unmountTree();
 
   currentFiles = files || [];
   currentContainerId = containerId;
@@ -137,13 +150,23 @@ export function renderFileTree(files, containerId, onSelect, projectId) {
   onSelectCb = onSelect;
 
   host.innerHTML = "";
-  Object.assign(host.style, TREE_THEME);
-  host.style.height = host.style.height || "60vh";
-
   if (!newPaths.length) {
     host.innerHTML = emptyMarkup();
     return;
   }
+
+  let library;
+  try {
+    library = await (treeLibrary ??= import("../vendor/file-tree.js"));
+  } catch (error) {
+    treeLibrary = undefined;
+    if (requestId === renderId) showToast(error.message || t("ft_refresh_failed"), "error");
+    return;
+  }
+  if (requestId !== renderId || !host.isConnected) return;
+  const { FileTree, prepareFileTreeInput, themeToTreeStyles } = library;
+  Object.assign(host.style, treeTheme(themeToTreeStyles));
+  host.style.height = host.style.height || "60vh";
 
   tree = new FileTree({
     preparedInput: prepareFileTreeInput(newPaths),
@@ -182,6 +205,7 @@ export function renderFileTree(files, containerId, onSelect, projectId) {
 
   tree.render({ fileTreeContainer: host });
 
+  treeHost = host;
   host.addEventListener("contextmenu", onTreeContextMenu);
 }
 
@@ -197,6 +221,7 @@ function handleSelectionChange(selectedPaths) {
 }
 
 async function handleRename(event) {
+  const view = viewId;
   const file = findByPath(event.sourcePath);
   if (!file) return;
   const newName = normPath(event.destinationPath).split("/").pop();
@@ -206,15 +231,16 @@ async function handleRename(event) {
   } catch (err) {
     showToast(err.message || t("ft_rename_failed"), "error");
   }
-  await refreshTree();
+  if (view === viewId) await refreshTree();
 }
 
 async function handleDropComplete(result) {
+  const view = viewId;
   const destDir = normPath(result.target?.directoryPath || "");
   let moved = 0;
-  for (const dragged of result.draggedPaths || []) {
-    const file = findByPath(dragged);
-    if (!file) continue;
+  const files = (result.draggedPaths || []).map(findByPath).filter(Boolean);
+  for (const file of files) {
+    if (view !== viewId) return;
     try {
       await filesApi.move(file.id, destDir);
       moved++;
@@ -223,75 +249,82 @@ async function handleDropComplete(result) {
     }
   }
   if (moved) showToast(t("ft_moved"), "success");
-  await refreshTree();
+  if (view === viewId) await refreshTree();
 }
 
 async function refreshTree() {
   if (!currentProjectId) return;
+  const view = viewId;
   try {
     const updated = await projectsApi.getById(currentProjectId);
-    renderFileTree(
+    if (view !== viewId) return;
+    await renderFileTree(
       updated.files || [],
       currentContainerId,
       onSelectCb,
       currentProjectId,
     );
   } catch (err) {
-    showToast(err.message || t("ft_refresh_failed"), "error");
+    if (view === viewId) showToast(err.message || t("ft_refresh_failed"), "error");
   }
 }
 
 // ---- Создание файлов/папок (вызывается кнопками на странице) -----------------
 
 function promptName({ title, label, placeholder, onSubmit }) {
-  showModal({
+  nameModalId = showModal({
     title,
     content: `
-        <div class="v1-form">
+        <form class="v1-form" id="ft-name-form">
             <div class="v1-field">
                 <label class="v1-label" for="ft-name-input">${escapeHtml(label)}</label>
-                <input type="text" id="ft-name-input" class="v1-input" placeholder="${escapeHtml(placeholder)}" />
+                <input type="text" id="ft-name-input" class="v1-input" placeholder="${escapeHtml(placeholder)}" required />
             </div>
-        </div>`,
+        </form>`,
     footer: `
-            <button class="v1-btn" data-action="cancel">${escapeHtml(t("common_cancel"))}</button>
-            <button class="v1-btn v1-btn-primary" data-action="ok">${escapeHtml(t("common_create"))}</button>`,
+            <button class="v1-btn" type="button" data-action="cancel">${escapeHtml(t("common_cancel"))}</button>
+            <button class="v1-btn v1-btn-primary" type="submit" data-action="ok">${escapeHtml(t("common_create"))}</button>`,
+    onClose: () => { nameModalId = null; },
   });
 
-  setTimeout(() => {
-    const okBtn = document.querySelector('[data-action="ok"]');
-    const cancelBtn = document.querySelector('[data-action="cancel"]');
-    const input = document.getElementById("ft-name-input");
-    if (input) input.focus();
-    if (cancelBtn) cancelBtn.addEventListener("click", () => closeModal());
-    if (okBtn) {
-      okBtn.addEventListener("click", async () => {
-        const name = (input?.value || "").trim();
-        if (!name) {
-          showToast(t("ft_enter_name"), "error");
-          return;
-        }
-        closeModal();
-        await onSubmit(name);
-      });
+  const overlay = document.getElementById(`modal-${nameModalId}`);
+  const form = overlay?.querySelector("#ft-name-form");
+  const input = form?.querySelector("#ft-name-input");
+  const submit = overlay?.querySelector('[data-action="ok"]');
+  overlay?.querySelector('[data-action="cancel"]')?.addEventListener("click", closeModal);
+  if (!form || !input || !submit) return;
+  submit.setAttribute("form", form.id);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!form.isConnected) return;
+    const name = input.value.trim();
+    if (!name) {
+      showToast(t("ft_enter_name"), "error");
+      return;
     }
-  }, 0);
+    closeModal();
+    await onSubmit(name);
+  });
+  input.focus();
 }
 
 // Создание файла/папки внутри parentPath ("" = корень).
 function createInFolder(parentPath, isFolder) {
+  const projectId = currentProjectId;
+  const view = viewId;
   promptName({
     title: isFolder ? t("ft_new_folder") : t("ft_new_file"),
     label: isFolder ? t("ft_folder_name") : t("ft_file_name"),
     placeholder: isFolder ? "my-folder" : "example.js",
     onSubmit: async (name) => {
+      if (view !== viewId || !projectId) return;
       try {
         if (isFolder) {
-          await filesApi.createFolder(currentProjectId, name, parentPath);
+          await filesApi.createFolder(projectId, name, parentPath);
           showToast(t("ft_folder_created"), "success");
         } else {
           await filesApi.create(
-            currentProjectId,
+            projectId,
             name,
             "",
             getFileTypeFromName(name),
@@ -303,7 +336,7 @@ function createInFolder(parentPath, isFolder) {
       } catch (err) {
         showToast(err.message || t("common_save_error"), "error");
       }
-      await refreshTree();
+      if (view === viewId) await refreshTree();
     },
   });
 }
@@ -405,22 +438,24 @@ function onTreeContextMenu(e) {
     }
   });
 
-  setTimeout(() => document.addEventListener("click", closeTreeContextMenu), 0);
+  document.addEventListener("click", closeTreeContextMenu);
 }
 
 function deleteEntry(file) {
+  const view = viewId;
   const message = file.is_folder
     ? t("ft_delete_folder_confirm")
     : t("ft_delete_file_confirm");
   confirmModal(message, async () => {
+    if (view !== viewId) return;
     try {
       await filesApi.delete(file.id);
       showToast(t("ft_deleted"), "success");
-      if (selectedItem?.id === file.id) selectedItem = null;
+      if (view === viewId && selectedItem?.id === file.id) selectedItem = null;
     } catch (err) {
       showToast(err.message || t("common_delete_error"), "error");
     }
-    await refreshTree();
+    if (view === viewId) await refreshTree();
   });
 }
 

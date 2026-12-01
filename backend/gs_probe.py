@@ -1,6 +1,7 @@
 """Проверка контракта get_session на подставных объектах: настоящая ошибка
 запроса обязана дойти до вызывающего, даже когда уборка падает."""
-import asyncio, logging
+import asyncio
+import logging
 from contextlib import suppress
 from typing import AsyncIterator
 
@@ -14,7 +15,7 @@ class DeadSession:
     async def invalidate(self): self.invalidated = True
 
 async def get_session_OLD(factory) -> AsyncIterator[object]:
-    async with factory() as session:      # поведение до правки
+    async with factory() as session:
         yield session
 
 async def get_session_NEW(factory) -> AsyncIterator[object]:
@@ -44,7 +45,7 @@ class _Ctx:
 
 async def drive(gen_factory, session):
     gen = gen_factory(lambda: _Ctx(session) if gen_factory is get_session_OLD else session)
-    s = await gen.asend(None)
+    await gen.asend(None)
     try:
         await gen.athrow(ValueError("НАСТОЯЩАЯ ошибка запроса"))
     except StopAsyncIteration:

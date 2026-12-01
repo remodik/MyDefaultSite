@@ -78,10 +78,8 @@
   .keybox { font-family:var(--mono); background:var(--bg); padding:12px; border-radius:8px;
     word-break:break-all; border:1px solid var(--accent); font-size:13px; color:var(--text2); }
   .diff-add { background:rgba(35,165,89,.16); } .diff-del { background:rgba(242,63,67,.16); }
-  /* !important: must beat #shell{display:flex} (ID) and .modal-bg{display:flex} (later rule). */
   .hidden { display:none !important; }
 
-  /* layout */
   #shell { display:flex; height:100vh; overflow:hidden; }
   #sidebar { width:232px; flex-shrink:0; background:var(--sidebar); border-right:1px solid var(--line);
     display:flex; flex-direction:column; padding:16px 12px; }
@@ -111,7 +109,6 @@
 </style>
 </head>
 <body>
-<!-- login -->
 <div id="login" class="modal-bg">
   <div class="modal" style="max-width:380px">
     <div class="brand" style="padding-left:0">
@@ -126,7 +123,6 @@
   </div>
 </div>
 
-<!-- app shell -->
 <div id="shell" class="hidden">
   <aside id="sidebar">
     <div class="brand">
@@ -140,7 +136,6 @@
       <button data-view="security"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1 1 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="M12 8v4"></path><path d="M12 16h.01"></path></svg><span style="flex:1">Security</span><span id="flag-badge" class="badge hidden"></span></button>
       <button data-view="logs"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13"></path><path d="M8 12h13"></path><path d="M8 18h13"></path><path d="M3 6h.01"></path><path d="M3 12h.01"></path><path d="M3 18h.01"></path></svg>Логи доступа</button>
     </nav>
-    <!-- Адрес, который вы даёте клиенту: он входит туда своим лицензионным ключом. -->
     <a href="/licensing/portal" target="_blank" style="display:flex; align-items:center; gap:10px; margin-top:14px;
        padding:9px 10px; border-radius:8px; font-size:12.5px; font-weight:600; color:var(--muted); border:1px dashed var(--border);">
       <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
@@ -160,11 +155,11 @@
 
 <script>
 const API = "/api/v1/licensing/admin";
-const TOKEN_KEY = "licensing_admin_token";
-const USER_KEY = "licensing_admin_user";
-let token = localStorage.getItem(TOKEN_KEY) || "";
+try {
+  localStorage.removeItem("licensing_admin_token");
+  localStorage.removeItem("licensing_admin_user");
+} catch {}
 
-// small feather-icon helpers
 const IC = {
   plus: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14"></path><path d="M5 12h14"></path></svg>',
   back: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>',
@@ -176,15 +171,14 @@ const IC = {
   upload: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6b7178" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>',
 };
 
-// ---- api helpers ----
 async function api(path, opts = {}) {
-  const headers = Object.assign({ "Authorization": "Bearer " + token }, opts.headers || {});
+  const headers = { ...opts.headers };
   if (opts.body && !(opts.body instanceof FormData)) {
     headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
   }
-  const res = await fetch(API + path, Object.assign({}, opts, { headers }));
-  if (res.status === 401 || res.status === 403) { logout(); throw new Error("Не авторизован"); }
+  const res = await fetch(API + path, Object.assign({}, opts, { headers, credentials: "include" }));
+  if (res.status === 401 || res.status === 403) { showLogin(); throw new Error("Не авторизован"); }
   if (res.status === 204) return null;
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail || ("HTTP " + res.status));
@@ -215,7 +209,6 @@ function setFlagBadge(n) {
   if (n > 0) { b.textContent = n; b.classList.remove("hidden"); } else b.classList.add("hidden");
 }
 
-// ---- modal ----
 function modal(html) {
   const root = document.getElementById("modal-root");
   root.innerHTML = `<div class="modal-bg"><div class="modal">${html}</div></div>`;
@@ -223,29 +216,36 @@ function modal(html) {
 }
 function closeModal() { document.getElementById("modal-root").innerHTML = ""; }
 
-// ---- auth ----
 async function login() {
   const username = document.getElementById("l-user").value.trim();
   const password = document.getElementById("l-pass").value;
   document.getElementById("l-err").textContent = "";
   try {
-    const res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
+    const res = await fetch("/api/auth/login", { method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ username, password }) });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Ошибка входа");
     if ((data.user || {}).role !== "admin") throw new Error("Требуется учётная запись администратора");
-    token = data.access_token; localStorage.setItem(TOKEN_KEY, token);
-    localStorage.setItem(USER_KEY, (data.user || {}).username || "admin");
-    boot();
+    await resume();
   } catch (e) { document.getElementById("l-err").textContent = e.message; }
 }
-function logout() {
-  token = ""; localStorage.removeItem(TOKEN_KEY);
+function showLogin() {
   document.getElementById("shell").classList.add("hidden");
   document.getElementById("login").classList.remove("hidden");
 }
-function boot() {
-  const name = localStorage.getItem(USER_KEY) || "admin";
+async function logout() {
+  try {
+    const response = await fetch("/api/auth/logout", { method: "POST", credentials: "include" });
+    if (!response.ok) throw new Error("Не удалось выйти");
+    showLogin();
+  } catch (error) { toast(error.message, true); }
+}
+async function resume() {
+  const response = await fetch("/api/auth/me", { credentials: "include" });
+  if (!response.ok) return;
+  const user = await response.json();
+  if (user.role !== "admin") throw new Error("Требуется учётная запись администратора");
+  const name = user.username || "admin";
   document.getElementById("user-name").textContent = name;
   document.getElementById("user-initial").textContent = (name[0] || "A").toUpperCase();
   document.getElementById("login").classList.add("hidden");
@@ -253,14 +253,12 @@ function boot() {
   navigate("dashboard");
 }
 
-// ---- navigation ----
 const views = {};
 function navigate(name, arg) {
   document.querySelectorAll("#nav button").forEach(b => b.classList.toggle("on", b.dataset.view === name));
   (views[name] || views.dashboard)(arg);
 }
 
-// ================= DASHBOARD =================
 views.dashboard = async () => {
   const app = document.getElementById("app");
   app.innerHTML = `<h1 style="margin-bottom:20px">Дашборд</h1><div id="dash" class="muted">Загрузка…</div>`;
@@ -281,8 +279,6 @@ views.dashboard = async () => {
         <span class="pill active" style="flex:0">${p.active} актив.</span><span class="pill suspended" style="flex:0">${p.suspended} приост.</span>
         <span class="pill revoked" style="flex:0">${p.revoked} отозв.</span><span class="pill unlocked" style="flex:0">${p.unlocked} unlocked</span>
       </div></div>`).join("") || `<p class="muted">Пока нет проектов.</p>`}</div>`;
-    // Клиенты, заявившие об оплате: требуют вашей ручной проверки, поэтому
-    // висят наверху дашборда, а не прячутся в списке лицензий.
     const claimsHtml = claims.length ? `<div class="card" style="border-color:var(--warn)">
       <div class="flex-between" style="justify-content:flex-start;gap:8px;margin-bottom:10px">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f0b232" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"></rect><path d="M2 10h20"></path></svg>
@@ -313,7 +309,6 @@ views.dashboard = async () => {
   } catch (e) { toast(e.message, true); }
 };
 
-// ================= PROJECTS =================
 views.projects = async () => {
   const app = document.getElementById("app");
   app.innerHTML = `<div class="flex-between" style="margin-bottom:20px"><h1>Проекты</h1>
@@ -487,7 +482,6 @@ async function deleteFile(fileId, projectId) {
   catch (e) { toast(e.message, true); }
 }
 
-// ================= CLIENTS & LICENSES =================
 views.clients = async () => {
   const app = document.getElementById("app");
   app.innerHTML = `<div class="flex-between" style="margin-bottom:20px"><h1>Клиенты и лицензии</h1>
@@ -539,6 +533,9 @@ async function newLicense(clientId) {
       <label>Тариф</label><select id="nl-plan">
         <option value="month">Месяц</option><option value="year">Год</option>
         <option value="lifetime" selected>Навсегда</option></select>
+      <label>Режим</label><select id="nl-mode">
+        <option value="local">Локальная загрузка</option>
+        <option value="remote">Удалённое исполнение</option></select>
       <label>Hardware fingerprint (опционально)</label><input id="nl-fp" placeholder="привязка к устройству">
       <label>Заметка</label><input id="nl-note">
       <div class="row" style="margin-top:16px"><button onclick="createLicense()">Создать и показать ключ</button>
@@ -551,6 +548,7 @@ async function createLicense() {
       client_id: +document.getElementById("nl-client").value,
       project_id: +document.getElementById("nl-project").value,
       plan: document.getElementById("nl-plan").value,
+      mode: document.getElementById("nl-mode").value,
       hardware_fingerprint: document.getElementById("nl-fp").value.trim() || null,
       note: document.getElementById("nl-note").value.trim() || null } });
     window._newKey = l.license_key;
@@ -591,6 +589,12 @@ async function manageLicense(id) {
         <button class="danger sm" onclick="revokeLic(${id})">Revoke</button>
         <button class="ghost sm" style="color:var(--unlocked);border-color:#9b59b6" onclick="unlockLic(${id})">Unlocked (передан)</button>
       </div>
+      <label>Режим лицензии</label>
+      <div class="row"><select id="license-mode">
+        <option value="" disabled ${l.mode ? "" : "selected"}>Выберите режим</option>
+        <option value="local" ${l.mode === "local" ? "selected" : ""}>Локальная загрузка</option>
+        <option value="remote" ${l.mode === "remote" ? "selected" : ""}>Удалённое исполнение</option></select>
+        <button class="ghost sm" onclick="setLicenseMode(${id})">Сохранить</button></div>
       <label>Продлить / изменить тариф</label>
       <div class="row"><select id="ext-plan"><option value="month">Месяц</option><option value="year">Год</option>
         <option value="lifetime">Навсегда</option></select>
@@ -602,10 +606,14 @@ async function manageLicense(id) {
       <div style="margin-top:16px"><button class="ghost" onclick="closeModal()">Закрыть</button></div>`);
   } catch (e) { toast(e.message, true); }
 }
-// ---- billing ----
-// Цена, которую клиент видит в личном кабинете (/licensing/portal), и ручное
-// подтверждение оплаты. Денег система не касается: "оплачено" — это ваше
-// утверждение после того, как вы сами проверили поступление.
+async function setLicenseMode(id) {
+  const mode = document.getElementById("license-mode").value;
+  if (!mode) return;
+  try {
+    await api(`/licenses/${id}/mode`, { method: "PATCH", body: { mode } });
+    toast("Режим лицензии сохранён"); manageLicense(id);
+  } catch (e) { toast(e.message, true); }
+}
 function billingBlock(l) {
   const claimed = l.payment_claimed_at
     ? `<p class="small" style="margin:0 0 10px;color:var(--warn)">
@@ -680,11 +688,10 @@ async function clearModule(licId, fileId) {
   catch (e) { toast(e.message, true); }
 }
 
-// ================= SECURITY EVENTS =================
 views.security = async () => {
   const app = document.getElementById("app");
   app.innerHTML = `<h1 style="margin-bottom:6px">Security events</h1>
-    <p class="muted small" style="margin:0 0 20px">Автоматические срабатывания kill-switch. Подтвердите revoke или снимите подозрение.</p>
+    <p class="muted small" style="margin:0 0 20px">Закройте событие, отзовите лицензию или явно восстановите доступ.</p>
     <div id="sec" class="muted">Загрузка…</div>`;
   try {
     const events = await api("/security-events");
@@ -701,19 +708,20 @@ views.security = async () => {
           ? `<span class="muted small" style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0">${IC.ok}${esc(e.resolution)||""}</span>`
           : `<div style="display:flex;gap:8px;flex-shrink:0">
               <button class="danger sm" onclick="resolveEvent(${e.id},'revoke')">Revoke</button>
-              <button class="ghost sm" onclick="resolveEvent(${e.id},'dismiss')">Снять</button></div>`}
+              <button class="ghost sm" onclick="resolveEvent(${e.id},'dismiss')">Снять подозрение</button>
+              ${e.can_reactivate ? `<button class="ok sm" onclick="resolveEvent(${e.id},'reactivate')">Реактивировать</button>` : ""}</div>`}
       </div>`).join("") || `<p class="muted">Событий нет.</p>`;
     setFlagBadge(events.filter(e => !e.resolved).length);
   } catch (e) { toast(e.message, true); }
 };
 async function resolveEvent(id, resolution) {
   if (resolution === "revoke" && !confirm("Отозвать лицензию?")) return;
+  const messages = { revoke: "Лицензия отозвана", dismiss: "Подозрение снято", reactivate: "Лицензия активирована" };
   try { await api(`/security-events/${id}`, { method: "PATCH", body: { resolution } });
-    toast(resolution === "revoke" ? "Лицензия отозвана" : "Подозрение снято"); views.security(); }
+    toast(messages[resolution]); views.security(); }
   catch (e) { toast(e.message, true); }
 }
 
-// ================= ACCESS LOGS =================
 let logState = { offset: 0, limit: 100 };
 views.logs = async () => {
   const app = document.getElementById("app");
@@ -754,7 +762,6 @@ async function loadLogs() {
 }
 function pageLogs(dir) { logState.offset = Math.max(0, logState.offset + dir * logState.limit); loadLogs(); }
 
-// ---- wire up ----
 document.getElementById("l-btn").addEventListener("click", login);
 document.getElementById("l-pass").addEventListener("keydown", e => { if (e.key === "Enter") login(); });
 document.getElementById("logout").addEventListener("click", logout);
@@ -762,7 +769,7 @@ document.getElementById("nav").addEventListener("click", e => {
   const btn = e.target.closest("button[data-view]");
   if (btn) navigate(btn.dataset.view);
 });
-if (token) boot();
+resume().catch(() => {});
 </script>
 </body>
 </html>

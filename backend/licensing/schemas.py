@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
+from core.serialization import utc_iso_string
+from licensing.models import LICENSE_PLANS, LICENSE_STATUSES, LicenseMode
+from licensing.paths import normalize_project_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-
-from licensing.models import LICENSE_PLANS, LICENSE_STATUSES
 
 
 # --------------------------------------------------------------------------- #
@@ -59,9 +60,6 @@ class ValidateResponse(BaseModel):
     status: str | None = None
     expires_at: str | None = None
     revalidate_after_seconds: int
-    # Dotted names of the modules this license may currently use (global
-    # enable AND per-license override). Lets a *running* client notice that a
-    # module was switched off without restarting. Only sent when valid.
     modules: list[str] | None = None
 
 
@@ -108,12 +106,7 @@ class ProjectFileUpload(_Strict):
     @field_validator("relative_path")
     @classmethod
     def validate_path(cls, value: str) -> str:
-        cleaned = value.replace("\\", "/").strip().strip("/")
-        if not cleaned.endswith(".py"):
-            raise ValueError("relative_path must be a .py file")
-        if ".." in cleaned.split("/"):
-            raise ValueError("relative_path must not contain '..'")
-        return cleaned
+        return normalize_project_path(value)
 
 
 class ProjectFilesUpload(_Strict):
@@ -128,7 +121,6 @@ class ProjectFileResponse(_Strict):
     version: int
     is_enabled: bool
     updated_at: str
-    # Plaintext source, included only on explicit single-file fetch (editor).
     content: str | None = None
 
 
@@ -144,12 +136,15 @@ class ClientCreate(_Strict):
 class ClientUpdate(_Strict):
     name: str | None = Field(None, min_length=1, max_length=255)
     contact: str | None = Field(None, max_length=255)
+    is_active: bool | None = None
+    revoke_portal_sessions: bool = False
 
 
 class ClientResponse(_Strict):
     id: int
     name: str
     contact: str | None
+    is_active: bool
     created_at: str
     license_count: int | None = None
 
@@ -158,6 +153,7 @@ class LicenseCreate(_Strict):
     client_id: int
     project_id: int
     plan: str = Field("lifetime")
+    mode: LicenseMode = "local"
     hardware_fingerprint: str | None = Field(None, max_length=256)
     note: str | None = Field(None, max_length=512)
 
@@ -167,6 +163,10 @@ class LicenseCreate(_Strict):
         if value not in LICENSE_PLANS:
             raise ValueError(f"plan must be one of {LICENSE_PLANS}")
         return value
+
+
+class LicenseModeUpdate(_Strict):
+    mode: LicenseMode
 
 
 class LicenseStatusUpdate(_Strict):
@@ -200,7 +200,6 @@ class ModuleOverrideUpdate(_Strict):
 class LicensePriceUpdate(_Strict):
     """Owner sets (or clears) the price a client sees in the portal."""
 
-    # Whole currency units. ``None`` clears the price (back to "nothing to pay").
     price_amount: int | None = Field(None, ge=0, le=100_000_000)
     price_currency: str = Field("RUB", min_length=3, max_length=3)
     payment_instructions: str | None = Field(None, max_length=4000)
@@ -234,6 +233,7 @@ class LicenseResponse(_Strict):
     key_last4: str
     status: str
     plan: str
+    mode: LicenseMode | None = None
     hardware_fingerprint: str | None
     expires_at: str | None
     note: str | None
@@ -247,7 +247,6 @@ class LicenseResponse(_Strict):
 
 
 class LicenseCreatedResponse(LicenseResponse):
-    # The plaintext key, shown exactly once at creation.
     license_key: str
 
 
@@ -270,6 +269,7 @@ class SecurityFlagResponse(_Strict):
     id: int
     license_id: int
     license_last4: str | None = None
+    can_reactivate: bool = False
     flag_type: str
     detected_at: str
     details: str | None
@@ -280,14 +280,7 @@ class SecurityFlagResponse(_Strict):
 
 
 class SecurityFlagResolve(_Strict):
-    resolution: str  # "revoke" or "dismiss"
-
-    @field_validator("resolution")
-    @classmethod
-    def validate_resolution(cls, value: str) -> str:
-        if value not in ("revoke", "dismiss"):
-            raise ValueError("resolution must be 'revoke' or 'dismiss'")
-        return value
+    resolution: Literal["revoke", "dismiss", "reactivate"]
 
 
 # --------------------------------------------------------------------------- #
@@ -319,6 +312,7 @@ class PortalLicense(BaseModel):
     key_last4: str
     status: str
     plan: str
+    mode: LicenseMode | None = None
     expires_at: str | None
     created_at: str
     price_amount: int | None
@@ -327,8 +321,6 @@ class PortalLicense(BaseModel):
     payment_instructions: str | None
     payment_claimed_at: str | None
     paid_at: str | None
-    # True once the code is permanently delivered (status == "unlocked"):
-    # the client may then browse and download the sources.
     can_download: bool
     module_count: int
 
@@ -352,9 +344,8 @@ class PortalFile(BaseModel):
     checksum: str
     version: int
     updated_at: str | None
-    # Plaintext source; only sent on an explicit single-file request.
     content: str | None = None
 
 
 def dt_iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value else None
+    return utc_iso_string(value)

@@ -1,16 +1,17 @@
 import { coursesApi } from '../api.js';
 import { isAuthenticated } from '../auth.js';
 import { router } from '../router.js';
-import { showToast, escapeHtml, renderMarkdown } from '../utils.js';
+import { showToast, escapeHtml, renderMarkdown, renderMarkdownMath, safeRedirect } from '../utils.js';
 import { showModal, closeModal } from '../components/modal.js';
 
 let course = null;
 let part = null;
-let currentCourseId = null;
-let currentPartId = null;
+let activeView = null;
+
+const PURCHASE_BUTTONS = '#reader-buy-part-btn, #reader-buy-course-btn';
 
 function formatPrice(amount) {
-    return `${Number(amount || 0).toLocaleString('ru-RU')} ₽`;
+    return `${escapeHtml(String(Number(amount || 0).toLocaleString('ru-RU')))} ₽`;
 }
 
 function sortedParts() {
@@ -99,20 +100,7 @@ function renderReader() {
         Prism.highlightAll();
     }
 
-    if (window.renderMathInElement) {
-        const markdownContainer = document.getElementById('reader-markdown-content');
-        if (markdownContainer) {
-            renderMathInElement(markdownContainer, {
-                delimiters: [
-                    { left: '$$', right: '$$', display: true },
-                    { left: '$', right: '$', display: false },
-                    { left: '\\[', right: '\\]', display: true },
-                    { left: '\\(', right: '\\)', display: false },
-                ],
-                throwOnError: false,
-            });
-        }
-    }
+    renderMarkdownMath(document.getElementById('reader-markdown-content'));
 }
 
 function renderNotFound(message = 'Раздел не найден') {
@@ -128,10 +116,11 @@ function renderNotFound(message = 'Раздел не найден') {
     `;
 
     const backBtn = document.getElementById('reader-back-course-btn');
+    const courseId = activeView?.courseId;
     if (backBtn) {
         backBtn.addEventListener('click', () => {
-            if (currentCourseId) {
-                router.navigate(`/courses/${currentCourseId}`);
+            if (courseId) {
+                router.navigate(`/courses/${encodeURIComponent(courseId)}`);
             } else {
                 router.navigate('/courses');
             }
@@ -140,10 +129,11 @@ function renderNotFound(message = 'Раздел не найден') {
 }
 
 function renderNoAccessBlock() {
+    const view = activeView;
     const container = document.getElementById('reader-content');
-    if (!container || !course) return;
+    if (!view?.isMounted || !container || !course) return;
 
-    const fallbackPart = (course.parts || []).find((item) => item.id === currentPartId) || null;
+    const fallbackPart = (course.parts || []).find((item) => String(item.id) === String(view.partId)) || null;
     const partPrice = Number(fallbackPart?.price || 0);
 
     container.innerHTML = `
@@ -169,13 +159,15 @@ function renderNoAccessBlock() {
 
     const buyPartBtn = document.getElementById('reader-buy-part-btn');
     if (buyPartBtn) {
-        buyPartBtn.addEventListener('click', () => handlePurchasePart(buyPartBtn));
+        buyPartBtn.addEventListener('click', () => handlePurchase(buyPartBtn, view.partId));
     }
 
     const buyCourseBtn = document.getElementById('reader-buy-course-btn');
     if (buyCourseBtn) {
-        buyCourseBtn.addEventListener('click', () => handlePurchaseCourse(buyCourseBtn));
+        buyCourseBtn.addEventListener('click', () => handlePurchase(buyCourseBtn));
     }
+
+    setPurchasing(view, view.isPurchasing);
 
     const backBtn = document.getElementById('reader-back-btn');
     if (backBtn) {
@@ -184,6 +176,8 @@ function renderNoAccessBlock() {
 }
 
 async function copyToClipboard(text) {
+    const view = activeView;
+    if (!view?.isMounted) return;
     if (!text) {
         showToast('Комментарий не найден', 'error');
         return;
@@ -191,8 +185,9 @@ async function copyToClipboard(text) {
 
     try {
         await navigator.clipboard.writeText(text);
-        showToast('Комментарий скопирован', 'success');
+        if (view.isMounted) showToast('Комментарий скопирован', 'success');
     } catch {
+        if (!view.isMounted) return;
         const area = document.createElement('textarea');
         area.value = text;
         document.body.appendChild(area);
@@ -209,7 +204,7 @@ function showSbpModal(sbp, onClosed) {
         return;
     }
 
-    showModal({
+    const modalId = showModal({
         title: 'Оплата через СБП',
         content: `
             <div class="v1-vstack">
@@ -231,132 +226,103 @@ function showSbpModal(sbp, onClosed) {
         },
     });
 
-    setTimeout(() => {
-        const closeBtn = document.getElementById('reader-close-sbp-btn');
-        const copyBtn = document.getElementById('reader-copy-sbp-btn');
-
-        if (closeBtn) {
-            closeBtn.addEventListener('click', closeModal);
-        }
-        if (copyBtn) {
-            copyBtn.addEventListener('click', async () => {
-                const comment = copyBtn.dataset.comment || '';
-                await copyToClipboard(comment);
-            });
-        }
-    }, 0);
+    const overlay = document.getElementById(`modal-${modalId}`);
+    overlay?.querySelector('#reader-close-sbp-btn')?.addEventListener('click', closeModal);
+    const copy = overlay?.querySelector('#reader-copy-sbp-btn');
+    copy?.addEventListener('click', () => copyToClipboard(copy.dataset.comment));
+    return modalId;
 }
 
-async function loadCourse(courseId) {
+async function refreshReader(view) {
+    const { courseId, partId } = view;
+    if (!view.isMounted || !courseId || !partId) return;
+    const loadId = ++view.loadId;
+    const isCurrent = () => view.isMounted && view.loadId === loadId;
     try {
-        course = await coursesApi.getById(courseId);
-        return true;
+        const loadedCourse = await coursesApi.getById(courseId);
+        if (!isCurrent()) return;
+        course = loadedCourse;
     } catch (error) {
-        showToast(error.message || 'Ошибка загрузки курса', 'error');
-        renderNotFound('Курс не найден');
-        return false;
+        if (!isCurrent()) return;
+        if (error?.status === 404 || error?.status === 403) {
+            renderNotFound(error.status === 404 ? 'Курс не найден' : 'Нет доступа к курсу');
+        } else {
+            showToast(error?.message || 'Ошибка загрузки курса', 'error');
+            renderNotFound('Ошибка загрузки курса');
+        }
+        return;
     }
-}
 
-async function loadPartContent(courseId, partId) {
     try {
-        part = await coursesApi.getPartContent(courseId, partId);
+        const loadedPart = await coursesApi.getPartContent(courseId, partId);
+        if (!isCurrent()) return;
+        part = loadedPart;
         renderReader();
     } catch (error) {
-        const message = error.message || '';
+        if (!isCurrent()) return;
 
-        if (message === 'Требуется покупка') {
+        if (error?.status === 403) {
             renderNoAccessBlock();
             return;
         }
 
-        if (message.includes('не найден')) {
+        if (error?.status === 404) {
             renderNotFound('Раздел не найден');
             return;
         }
 
-        showToast(message || 'Ошибка загрузки раздела', 'error');
+        showToast(error?.message || 'Ошибка загрузки раздела', 'error');
         renderNotFound('Ошибка загрузки раздела');
     }
 }
 
-async function refreshReader() {
-    if (!currentCourseId || !currentPartId) return;
-
-    const loaded = await loadCourse(currentCourseId);
-    if (!loaded) return;
-
-    await loadPartContent(currentCourseId, currentPartId);
+function setPurchasing(view, isPurchasing) {
+    view.isPurchasing = isPurchasing;
+    document.getElementById('reader-content')?.querySelectorAll(PURCHASE_BUTTONS).forEach((button) => {
+        button.disabled = isPurchasing;
+    });
 }
 
-async function handlePurchaseCourse(button) {
+async function handlePurchase(button, partId = null) {
+    const view = activeView;
+    if (!view?.isMounted || view.isPurchasing || !button.isConnected) return;
     if (!isAuthenticated()) {
         await router.navigate('/login');
         return;
     }
 
-    const initialText = button ? button.innerHTML : '';
-    if (button) {
-        button.disabled = true;
-        button.textContent = 'Загрузка…';
-    }
-
+    const courseId = view.courseId;
+    const initialContent = [...button.childNodes];
+    setPurchasing(view, true);
+    button.textContent = 'Загрузка…';
+    let redirecting = false;
     try {
-        const response = await coursesApi.purchaseCourse(currentCourseId);
+        const response = partId === null
+            ? await coursesApi.purchaseCourse(courseId)
+            : await coursesApi.purchasePart(courseId, partId);
+        if (!view.isMounted) return;
+
         if (response?.confirmation_url) {
+            safeRedirect(response.confirmation_url);
+            redirecting = true;
             showToast('Переходим к оплате…', 'info');
-            window.location.href = response.confirmation_url;
             return;
         }
         if (response?.sbp) {
-            showSbpModal(response.sbp, async () => {
-                await refreshReader();
+            view.sbpModalId = showSbpModal(response.sbp, () => {
+                if (view.isMounted) return refreshReader(view);
             });
         } else {
-            await refreshReader();
+            await refreshReader(view);
         }
     } catch (error) {
-        showToast(error.message || 'Ошибка покупки курса', 'error');
+        if (view.isMounted) {
+            showToast(error?.message || (partId === null ? 'Ошибка покупки курса' : 'Ошибка покупки раздела'), 'error');
+        }
     } finally {
-        if (button) {
-            button.disabled = false;
-            button.innerHTML = initialText;
-        }
-    }
-}
-
-async function handlePurchasePart(button) {
-    if (!isAuthenticated()) {
-        await router.navigate('/login');
-        return;
-    }
-
-    const initialText = button ? button.innerHTML : '';
-    if (button) {
-        button.disabled = true;
-        button.textContent = 'Загрузка…';
-    }
-
-    try {
-        const response = await coursesApi.purchasePart(currentCourseId, currentPartId);
-        if (response?.confirmation_url) {
-            showToast('Переходим к оплате…', 'info');
-            window.location.href = response.confirmation_url;
-            return;
-        }
-        if (response?.sbp) {
-            showSbpModal(response.sbp, async () => {
-                await refreshReader();
-            });
-        } else {
-            await refreshReader();
-        }
-    } catch (error) {
-        showToast(error.message || 'Ошибка покупки раздела', 'error');
-    } finally {
-        if (button) {
-            button.disabled = false;
-            button.innerHTML = initialText;
+        if (view.isMounted && !redirecting) {
+            if (button.isConnected) button.replaceChildren(...initialContent);
+            setPurchasing(view, false);
         }
     }
 }
@@ -372,20 +338,27 @@ export function render() {
 }
 
 export async function mount(params) {
-    currentCourseId = params?.courseId || null;
-    currentPartId = params?.partId || null;
+    const view = {
+        isMounted: true, isPurchasing: false, sbpModalId: null, loadId: 0,
+        courseId: params?.courseId, partId: params?.partId,
+    };
+    activeView = view;
 
-    if (!currentCourseId || !currentPartId) {
+    if (!view.courseId || !view.partId) {
         renderNotFound('Раздел не найден');
         return;
     }
 
-    await refreshReader();
+    await refreshReader(view);
 }
 
 export function unmount() {
+    const view = activeView;
+    activeView = null;
+    if (view) {
+        view.isMounted = false;
+        if (view.sbpModalId && document.getElementById(`modal-${view.sbpModalId}`)) closeModal();
+    }
     course = null;
     part = null;
-    currentCourseId = null;
-    currentPartId = null;
 }

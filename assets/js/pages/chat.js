@@ -1,21 +1,28 @@
-import { clearChatWebSocketStatus, conversationsApi, createChatWebSocket, getToken, meApi, resolveApiUrl, usersApi } from '../api.js';
-import { getUser } from '../auth.js';
+import { clearChatWebSocketStatus, authApi, conversationsApi, createChatWebSocket, meApi, resolveApiUrl, usersApi } from '../api.js';
+import { getUser, isAuthenticated } from '../auth.js';
 import { hideUserPopup, showUserPopup } from '../components/user-popup.js';
-import { debounce, escapeHtml, formatRelativeTime, formatTime, renderMarkdown, showToast } from '../utils.js';
+import { escapeHtml, formatRelativeTime, formatTime, renderMarkdown, renderMarkdownMath, showToast } from '../utils.js';
 import { t } from '../i18n.js';
 
 const MAX_RECONNECT_ATTEMPTS = 5;
 const DM_POLL_INTERVAL_MS = 2500;
+const DM_PAGE_SIZE = 50;
 const SCROLL_BOTTOM_THRESHOLD = 72;
 
 let ws = null;
 let dmPollTimer = null;
+let reconnectTimer = null;
+let searchDebounceTimer = null;
 let reconnectAttempts = 0;
 let mounted = false;
+let mountVersion = 0;
+let conversationVersion = 0;
+let conversationsRequestId = 0;
+let searchRequestId = 0;
+let pendingConversation = null;
 
 let mode = 'global';
 let activeConversationId = null;
-let activeDmUserId = null;
 
 let globalConnectionState = 'connecting';
 let dmConnectionState = 'connected';
@@ -147,6 +154,8 @@ function setGlobalConnectionState(nextState) {
     if (mode === 'global') {
         renderConnectionStatus();
         syncInputState();
+    } else {
+        syncChannelDot();
     }
 }
 
@@ -160,10 +169,12 @@ function setDmConnectionState(nextState) {
 
 function renderEmptyState() {
     if (mode === 'dm') {
+        const label = dmConnectionState === 'connecting' ? t('loading')
+            : dmConnectionState === 'disconnected' ? 'Не удалось загрузить сообщения' : 'Сообщений пока нет';
         return `
             <div class="chat-empty-state">
                 <div class="chat-empty-icon"><i class="fas fa-comments"></i></div>
-                <h3>Выберите диалог слева</h3>
+                <h3 role="status">${escapeHtml(label)}</h3>
             </div>
         `;
     }
@@ -179,7 +190,7 @@ function renderChatMessageContent(message) {
     const text = String(message ?? '');
     if (!window.marked) return escapeHtml(text).replace(/\n/g, '<br>');
 
-    return String(renderMarkdown(escapeHtml(text)) || '');
+    return String(renderMarkdown(text, { escapeMarkup: true }) || '');
 }
 
 function stripMarkdownToPlainText(value) {
@@ -245,7 +256,7 @@ function applyRoomUserTrigger(userId) {
     }
 }
 
-function renderMessages(forceBottom = false) {
+function renderMessages(forceBottom = false, preserveScroll = false) {
     if (!messagesEl || !messagesInnerEl) return;
     const beforeHeight = messagesEl.scrollHeight;
     const beforeTop = messagesEl.scrollTop;
@@ -278,8 +289,9 @@ function renderMessages(forceBottom = false) {
             </div>
         `;
     }).join('');
+    renderMarkdownMath(messagesInnerEl);
 
-    if (forceBottom || shouldStickToBottom || wasNearBottom) {
+    if (!preserveScroll && (forceBottom || shouldStickToBottom || wasNearBottom)) {
         scrollToBottom();
     } else {
         const delta = messagesEl.scrollHeight - beforeHeight;
@@ -319,7 +331,7 @@ function setDmInUrl(userId = null) {
     const url = new URL(window.location.href);
     if (userId) url.searchParams.set('dm', userId);
     else url.searchParams.delete('dm');
-    const path = `${url.pathname}${url.search}`;
+    const path = `${url.pathname}${url.search}${url.hash}`;
     history.replaceState({ path }, '', path);
 }
 
@@ -419,130 +431,167 @@ function renderSearchResults() {
 }
 
 async function loadConversations(silent = false) {
+    const requestId = ++conversationsRequestId;
     try {
-        conversations = await meApi.getConversations();
-        conversations.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+        const items = await meApi.getConversations();
+        if (!mounted || requestId !== conversationsRequestId) return;
+        conversations = items.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
         renderConversationsList();
         updateHeader();
     } catch (error) {
-        if (!silent) showToast(error.message || 'Не удалось загрузить диалоги', 'error');
+        if (mounted && requestId === conversationsRequestId && !silent) {
+            showToast(error.message || 'Не удалось загрузить диалоги', 'error');
+        }
     }
 }
 
+function isCurrentConversation(id, version) {
+    return mounted && id === activeConversationId && version === conversationVersion;
+}
+
+function mergeDmMessages(items) {
+    const byId = new Map(dmMessages.map((message) => [message.id, message]));
+    for (const raw of items) {
+        const message = normalizeMessage(raw);
+        if (!byId.has(message.id)) byId.set(message.id, message);
+    }
+    if (byId.size === dmMessages.length) return false;
+    dmMessages = [...byId.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    return true;
+}
+
 async function loadDmMessages(forceBottom = false, silent = false) {
-    if (!activeConversationId) return;
+    const targetConvId = activeConversationId;
+    const targetVersion = conversationVersion;
+    if (!targetConvId) return;
     try {
-        const items = await conversationsApi.getMessages(activeConversationId, { limit: 50 });
-        const fresh = (items || []).map(normalizeMessage);
-        dmHasMoreHistory = fresh.length >= 50;
-        if (silent) {
-            // Poll-обновление: не затираем историю, подгруженную через "load more" вверх,
-            // а только добавляем новые сообщения, которых ещё нет в списке.
-            const knownIds = new Set(dmMessages.map((item) => item.id));
-            const newOnes = fresh.filter((item) => !knownIds.has(item.id));
-            if (newOnes.length) dmMessages = [...dmMessages, ...newOnes];
-        } else {
-            dmMessages = fresh;
-        }
-        if (mode === 'dm') renderMessages(forceBottom);
+        const items = await conversationsApi.getMessages(targetConvId, { limit: DM_PAGE_SIZE });
+        if (!isCurrentConversation(targetConvId, targetVersion)) return;
+        const fresh = items || [];
+        if (!silent) dmHasMoreHistory = fresh.length >= DM_PAGE_SIZE;
+        const changed = mergeDmMessages(fresh);
+        const wasDisconnected = dmConnectionState === 'disconnected';
         setDmConnectionState('connected');
+        if (changed || !silent || wasDisconnected) renderMessages(forceBottom);
     } catch (error) {
+        if (!isCurrentConversation(targetConvId, targetVersion)) return;
         setDmConnectionState('disconnected');
+        if (!dmMessages.length) renderMessages();
         if (!silent) showToast(error.message || 'Не удалось загрузить DM сообщения', 'error');
     }
 }
 
 async function loadOlderDmMessages() {
-    if (!activeConversationId || !dmHasMoreHistory || isLoadingOlderDm) return;
+    const targetConvId = activeConversationId;
+    const targetVersion = conversationVersion;
+    if (!targetConvId || !dmHasMoreHistory || isLoadingOlderDm) return;
     const oldest = dmMessages.find((item) => item.type !== 'system');
     if (!oldest) return;
 
     isLoadingOlderDm = true;
     try {
-        const items = await conversationsApi.getMessages(activeConversationId, { limit: 50, before: oldest.timestamp });
-        const older = (items || []).map(normalizeMessage);
-        dmHasMoreHistory = older.length >= 50;
-        if (older.length) {
-            const knownIds = new Set(dmMessages.map((item) => item.id));
-            const toPrepend = older.filter((item) => !knownIds.has(item.id));
-            if (toPrepend.length && messagesEl) {
-                const beforeHeight = messagesEl.scrollHeight;
-                dmMessages = [...toPrepend, ...dmMessages];
-                if (mode === 'dm') {
-                    renderMessages(false);
-                    messagesEl.scrollTop += messagesEl.scrollHeight - beforeHeight;
-                }
-            }
-        }
+        const items = await conversationsApi.getMessages(targetConvId, {
+            limit: DM_PAGE_SIZE, before: oldest.timestamp,
+        });
+        if (!isCurrentConversation(targetConvId, targetVersion)) return;
+        const older = items || [];
+        dmHasMoreHistory = older.length >= DM_PAGE_SIZE;
+        if (mergeDmMessages(older)) renderMessages(false, true);
     } catch (error) {
-        showToast(error.message || 'Не удалось загрузить историю диалога', 'error');
+        if (isCurrentConversation(targetConvId, targetVersion)) {
+            showToast(error.message || 'Не удалось загрузить историю диалога', 'error');
+        }
     } finally {
-        isLoadingOlderDm = false;
+        if (isCurrentConversation(targetConvId, targetVersion)) isLoadingOlderDm = false;
     }
 }
 
 function stopDmPolling() {
-    if (dmPollTimer) clearInterval(dmPollTimer);
+    clearTimeout(dmPollTimer);
     dmPollTimer = null;
 }
 
-function startDmPolling() {
+function startDmPolling(targetConvId, targetVersion) {
     stopDmPolling();
-    dmPollTimer = setInterval(() => {
-        if (!mounted || mode !== 'dm') return;
-        loadDmMessages(false, true);
-    }, DM_POLL_INTERVAL_MS);
+    const poll = async () => {
+        if (!isCurrentConversation(targetConvId, targetVersion)) return;
+        dmPollTimer = null;
+        await loadDmMessages(false, true);
+        if (isCurrentConversation(targetConvId, targetVersion)) {
+            dmPollTimer = setTimeout(poll, DM_POLL_INTERVAL_MS);
+        }
+    };
+    dmPollTimer = setTimeout(poll, DM_POLL_INTERVAL_MS);
+}
+
+function changeChannel(conversation = null, updateUrl = true) {
+    hideUserPopup();
+    pendingConversation = null;
+    const version = ++conversationVersion;
+    stopDmPolling();
+    if (isSending && inputEl) {
+        inputEl.value = '';
+        inputEl.style.height = 'auto';
+    }
+    isSending = false;
+    mode = conversation ? 'dm' : 'global';
+    activeConversationId = conversation?.id ?? null;
+    dmMessages = [];
+    dmHasMoreHistory = true;
+    isLoadingOlderDm = false;
+    shouldStickToBottom = true;
+    if (updateUrl) setDmInUrl(conversation?.partner?.id);
+    if (conversation) setDmConnectionState('connecting');
+    updateHeader();
+    renderConversationsList();
+    renderMessages(true);
+    return version;
 }
 
 function activateGlobal(updateUrl = true) {
-    hideUserPopup();
-    mode = 'global';
-    activeConversationId = null;
-    activeDmUserId = null;
-    stopDmPolling();
-    if (updateUrl) setDmInUrl(null);
-    updateHeader();
-    renderConversationsList();
-    renderMessages();
+    changeChannel(null, updateUrl);
 }
 
 async function activateConversation(conversation, updateUrl = true) {
     if (!conversation?.id) return;
-    hideUserPopup();
-    mode = 'dm';
-    activeConversationId = conversation.id;
-    activeDmUserId = conversation.partner?.id || null;
-    dmHasMoreHistory = true;
-    isLoadingOlderDm = false;
-    if (updateUrl) setDmInUrl(activeDmUserId);
-    setDmConnectionState('connecting');
-    updateHeader();
-    renderConversationsList();
+    if (conversation.id === activeConversationId) {
+        pendingConversation = null;
+        return;
+    }
+    const version = changeChannel(conversation, updateUrl);
     await loadDmMessages(true);
-    startDmPolling();
+    if (isCurrentConversation(conversation.id, version)) startDmPolling(conversation.id, version);
 }
 
-async function startConversationWithUser(userId) {
+async function startConversationWithUser(userId, updateUrl = true) {
     const normalizedUserId = String(userId || '').trim();
-    if (!normalizedUserId) return;
+    if (!normalizedUserId || !mounted) return;
 
     const existing = conversations.find((item) => item.partner?.id === normalizedUserId);
     if (existing) {
-        await activateConversation(existing);
+        clearSearch();
+        await activateConversation(existing, updateUrl);
         return;
     }
 
+    if (pendingConversation?.userId === normalizedUserId) return;
+    const request = { userId: normalizedUserId };
+    pendingConversation = request;
+    const currentMount = mountVersion;
     try {
         const conversation = await conversationsApi.createOrGet(normalizedUserId);
+        if (!mounted || pendingConversation !== request) return;
+        ++conversationsRequestId;
         conversations = [conversation, ...conversations.filter((item) => item.id !== conversation.id)];
-        renderConversationsList();
-        await activateConversation(conversation);
-        await loadConversations(true);
-        searchResults = [];
-        if (searchInputEl) searchInputEl.value = '';
-        renderSearchResults();
+        clearSearch();
+        await activateConversation(conversation, updateUrl);
+        if (mounted && mountVersion === currentMount) await loadConversations(true);
     } catch (error) {
-        showToast(error.message || 'Не удалось создать диалог', 'error');
+        if (mounted && pendingConversation === request) {
+            showToast(error.message || 'Не удалось создать диалог', 'error');
+        }
+    } finally {
+        if (pendingConversation === request) pendingConversation = null;
     }
 }
 
@@ -559,33 +608,49 @@ async function sendMessage(text) {
         return true;
     }
 
-    if (!activeConversationId) {
+    const targetConvId = activeConversationId;
+    const targetVersion = conversationVersion;
+    const currentMount = mountVersion;
+    if (!targetConvId) {
         showToast('Сначала выберите диалог', 'warning');
         return false;
     }
 
     try {
-        const message = await conversationsApi.sendMessage(activeConversationId, payload);
-        dmMessages.push(normalizeMessage(message));
-        renderMessages(true);
-        await loadConversations(true);
-        setDmConnectionState('connected');
+        const message = await conversationsApi.sendMessage(targetConvId, payload);
+        if (isCurrentConversation(targetConvId, targetVersion)) {
+            mergeDmMessages([message]);
+            setDmConnectionState('connected');
+            renderMessages(true);
+        }
+        if (mounted && mountVersion === currentMount) void loadConversations(true);
         return true;
     } catch (error) {
-        setDmConnectionState('disconnected');
-        showToast(error.message || 'Не удалось отправить сообщение', 'error');
+        if (isCurrentConversation(targetConvId, targetVersion)) {
+            setDmConnectionState('disconnected');
+            showToast(error.message || 'Не удалось отправить сообщение', 'error');
+        }
         return false;
     }
 }
 
-function connectWebSocket() {
-    const token = getToken();
-    if (!token) return;
+function detachWebSocket() {
+    const socket = ws;
+    if (socket) socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+    ws = null;
+    return socket;
+}
 
+function connectWebSocket() {
+    if (!mounted || ws || !isAuthenticated()) return;
+
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+    const currentMount = mountVersion;
     setGlobalConnectionState('connecting');
-    ws = createChatWebSocket(
-        token,
+    const socket = createChatWebSocket(
         (data) => {
+            if (!mounted || ws !== socket) return;
             if (data.type === 'history') {
                 globalMessages = (data.messages || []).map(normalizeMessage);
                 if (mode === 'global') renderMessages(true);
@@ -617,33 +682,34 @@ function connectWebSocket() {
             }
         },
         () => {
+            if (!mounted || ws !== socket) return;
             reconnectAttempts = 0;
             setGlobalConnectionState('connected');
         },
         () => {
+            if (!mounted || ws !== socket) return;
+            detachWebSocket();
             setGlobalConnectionState('disconnected');
-            if (!mounted || reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return;
+            if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return;
             reconnectAttempts += 1;
-            setTimeout(() => {
-                if (mounted && document.getElementById('chat-messages')) connectWebSocket();
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+                if (!mounted || mountVersion !== currentMount) return;
+                reconnectTimer = null;
+                connectWebSocket();
             }, 2000 * reconnectAttempts);
+            authApi.getMe().catch(() => {});
         },
-        () => setGlobalConnectionState('disconnected'),
+        () => {
+            if (mounted && ws === socket) setGlobalConnectionState('disconnected');
+        },
     );
+    ws = socket;
 }
 
 async function applyModeFromUrl() {
     const dmUserId = (new URL(window.location.href).searchParams.get('dm') || '').trim();
-    if (!dmUserId) {
-        activateGlobal(false);
-        return;
-    }
-    const conversation = conversations.find((item) => item.partner?.id === dmUserId);
-    if (!conversation) {
-        activateGlobal(false);
-        return;
-    }
-    await activateConversation(conversation, false);
+    if (dmUserId) await startConversationWithUser(dmUserId, false);
 }
 
 function showPopupFromTrigger(triggerEl) {
@@ -652,22 +718,44 @@ function showPopupFromTrigger(triggerEl) {
     showUserPopup(userId, triggerEl);
 }
 
-const handleSearchInput = debounce(async () => {
-    if (!searchInputEl) return;
+function stopSearch() {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+    ++searchRequestId;
+}
+
+function clearSearch() {
+    stopSearch();
+    searchResults = [];
+    if (searchInputEl) searchInputEl.value = '';
+    renderSearchResults();
+}
+
+function handleSearchInput() {
+    if (!mounted || !searchInputEl) return;
+    stopSearch();
+    const requestId = searchRequestId;
     const query = searchInputEl.value.trim();
     if (!query) {
-        searchResults = [];
-        renderSearchResults();
+        clearSearch();
         return;
     }
-    try {
-        searchResults = await usersApi.search(query, 20);
-    } catch (error) {
-        searchResults = [];
-        showToast(error.message || 'Ошибка поиска пользователей', 'error');
-    }
-    renderSearchResults();
-}, 250);
+
+    searchResultsEl?.classList.add('hidden');
+    searchDebounceTimer = setTimeout(async () => {
+        searchDebounceTimer = null;
+        try {
+            const results = await usersApi.search(query, 20);
+            if (!mounted || requestId !== searchRequestId) return;
+            searchResults = results;
+        } catch (error) {
+            if (!mounted || requestId !== searchRequestId) return;
+            searchResults = [];
+            showToast(error.message || 'Ошибка поиска пользователей', 'error');
+        }
+        renderSearchResults();
+    }, 250);
+}
 
 export function render() {
     return `
@@ -724,11 +812,14 @@ export function render() {
 
 export async function mount() {
     mounted = true;
+    const currentMount = ++mountVersion;
+    const initialChannel = ++conversationVersion;
     reconnectAttempts = 0;
+    globalConnectionState = 'connecting';
+    dmConnectionState = 'connected';
     shouldStickToBottom = true;
     mode = 'global';
     activeConversationId = null;
-    activeDmUserId = null;
 
     messagesEl = document.getElementById('chat-messages');
     messagesInnerEl = document.getElementById('chat-messages-inner');
@@ -748,18 +839,25 @@ export async function mount() {
     if (formEl) {
         formEl.addEventListener('submit', async (event) => {
             event.preventDefault();
-            if (!inputEl || isSending) return;
-            const text = inputEl.value;
+            if (!mounted || !inputEl || isSending) return;
+            const composer = inputEl;
+            const targetVersion = conversationVersion;
+            const text = composer.value;
             if (!text.trim()) return;
             isSending = true;
             syncInputState();
-            const sent = await sendMessage(text);
-            if (sent) {
-                inputEl.value = '';
-                inputEl.style.height = 'auto';
+            try {
+                const sent = await sendMessage(text);
+                if (sent && mounted && targetVersion === conversationVersion && composer.value === text) {
+                    composer.value = '';
+                    composer.style.height = 'auto';
+                }
+            } finally {
+                if (mounted && targetVersion === conversationVersion) {
+                    isSending = false;
+                    syncInputState();
+                }
             }
-            isSending = false;
-            syncInputState();
         });
     }
 
@@ -855,33 +953,44 @@ export async function mount() {
 
     connectWebSocket();
     await loadConversations();
-    await applyModeFromUrl();
+    if (mounted && mountVersion === currentMount && conversationVersion === initialChannel && !pendingConversation) {
+        await applyModeFromUrl();
+    }
 }
 
 export function unmount() {
     mounted = false;
+    pendingConversation = null;
+    ++conversationsRequestId;
     hideUserPopup();
     stopDmPolling();
+    stopSearch();
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     if (popupWriteHandler) {
         window.removeEventListener('user-popup:write', popupWriteHandler);
         popupWriteHandler = null;
     }
-    if (ws) {
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.close();
-        ws = null;
-        clearChatWebSocketStatus();
-    }
+    detachWebSocket()?.close();
+    clearChatWebSocketStatus();
+    isSending = false;
+    isLoadingOlderDm = false;
     globalMessages = [];
     dmMessages = [];
     conversations = [];
     searchResults = [];
     messagesEl = null;
     messagesInnerEl = null;
+    formEl = null;
+    inputEl = null;
+    scrollBottomBtnEl = null;
     roomAvatarTriggerEl = null;
     roomAvatarEl = null;
     roomTitleTriggerEl = null;
     roomTitleEl = null;
     roomSubtitleEl = null;
+    connectionStatusEl = null;
+    conversationsListEl = null;
+    searchInputEl = null;
+    searchResultsEl = null;
 }

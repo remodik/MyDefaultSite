@@ -7,6 +7,9 @@ let activeUserId = '';
 let activeAnchorEl = null;
 let listenersAttached = false;
 let renderRequestId = 0;
+const anchorObserver = new MutationObserver(() => {
+    if (activeAnchorEl && !activeAnchorEl.isConnected) hideUserPopup();
+});
 
 function ensurePopupElement() {
     if (popupEl) return popupEl;
@@ -34,6 +37,7 @@ function attachListeners() {
     document.addEventListener('keydown', handleEscape, true);
     window.addEventListener('resize', handleReposition);
     window.addEventListener('scroll', handleReposition, true);
+    anchorObserver.observe(document.body, { childList: true, subtree: true });
     listenersAttached = true;
 }
 
@@ -43,6 +47,7 @@ function detachListeners() {
     document.removeEventListener('keydown', handleEscape, true);
     window.removeEventListener('resize', handleReposition);
     window.removeEventListener('scroll', handleReposition, true);
+    anchorObserver.disconnect();
     listenersAttached = false;
 }
 
@@ -115,7 +120,11 @@ function renderProfile(profile) {
 }
 
 function positionPopup() {
-    if (!popupEl || !activeAnchorEl || !popupEl.classList.contains('is-visible')) return;
+    if (!popupEl?.classList.contains('is-visible')) return;
+    if (!activeAnchorEl?.isConnected) {
+        hideUserPopup();
+        return;
+    }
 
     const anchorRect = activeAnchorEl.getBoundingClientRect();
     const margin = 10;
@@ -154,7 +163,7 @@ function positionPopup() {
 
 export async function showUserPopup(userId, anchorElement) {
     const normalizedUserId = String(userId || '').trim();
-    if (!normalizedUserId || !anchorElement) {
+    if (!normalizedUserId || !anchorElement?.isConnected) {
         hideUserPopup();
         return;
     }
@@ -176,7 +185,7 @@ export async function showUserPopup(userId, anchorElement) {
         positionPopup();
     } catch (error) {
         if (requestId !== renderRequestId || activeUserId !== normalizedUserId) return;
-        renderError(error.message);
+        renderError(error?.message || 'Ошибка загрузки профиля');
         positionPopup();
     }
 }

@@ -9,7 +9,11 @@ path**; Mode B is an optional, deliberately-simple extension):
 - **Mode A (`/api/v1/project/fetch`)** — returns an encrypted archive of the
   project's files; the client decrypts and runs them locally.
 - **Mode B (`/api/v1/project/execute`)** — runs `entrypoint(**args)` on the
-  server in an in-memory virtual package and returns only the JSON result.
+  server in an in-memory virtual package and returns the JSON result. Declare
+  the remotely callable names in each module's `__exported__`, for example
+  `__exported__ = ("calculate_reward",)` in `core.py` for the
+  `core.calculate_reward` entrypoint. Exported functions must be public and
+  defined in that module. Add these declarations to existing remote projects.
 
 All tables use the `lic_` prefix (they do **not** touch the site's existing
 `projects` / `files` / `licenses` tables).
@@ -23,7 +27,7 @@ All tables use the `lic_` prefix (they do **not** touch the site's existing
 | `crypto.py` | At-rest + transport encryption, key gen/hash (crypto is isolated here). |
 | `service.py` | Shared queries: license resolution, effective-file computation, validity rules, logging. |
 | `virtual_package.py` | In-memory `importlib` loader (natural package mount) for Mode B. |
-| `executor.py` | Execution sandbox (thread+timeout default; `ProcessExecutor` for POSIX hardening). |
+| `executor.py` | Mode B worker process, resource limits and enforced timeout. |
 | `runtime.py` | Mode B engine: cache, entrypoint resolution, timed execution. |
 | `security.py` | Auto-suspend triggers (scrape / leaked key / failure bursts) + webhook alerts. |
 | `client_routes.py` | Public endpoints (`/api/v1/project/*`) — the bot API. |
@@ -35,16 +39,7 @@ All tables use the `lic_` prefix (they do **not** touch the site's existing
 
 ## Setup
 
-1. **Schema.** Nothing to run: `init_models()` creates the `lic_*` tables on
-   startup, matching the rest of this app.
-
-   Migration files exist under `alembic/versions/` for reference, but this repo
-   ships **no `alembic.ini`**, so `alembic upgrade head` will not run as-is.
-   Because `create_all()` never alters an existing table, columns added after a
-   table already shipped are applied by idempotent `ALTER`s in `init_models()`
-   (see `database.py`) — that is how the billing columns reach a deployed DB.
-   **Adding a column to an existing `lic_*` table means adding it there too**,
-   otherwise production silently keeps the old schema.
+1. **Schema.** Run `uv run --locked alembic upgrade head` from the repository root before starting the API. Add an Alembic revision for changes to existing `lic_*` tables.
 
 2. **Environment variables:**
 
@@ -53,6 +48,7 @@ All tables use the `lic_` prefix (they do **not** touch the site's existing
    | `LICENSING_MASTER_KEY` | **prod** | Key for at-rest encryption of file content. Falls back to `SECRET_KEY` in dev with a warning — **set it explicitly in production** (rotating it makes existing stored files undecryptable). |
    | `SECRET_KEY` | yes | Reused for admin JWT (same as the rest of the site). |
    | `LICENSING_ALERT_WEBHOOK` | no | Discord/Slack webhook; posted to on auto-suspend. |
+   | `REDIS_URL` | multi-worker | Shared storage for SlowAPI and expiring license anomaly counters. Use the same Redis database on every worker. |
    | `LICENSING_EXEC_TIMEOUT` | no | Mode B per-call timeout, seconds (default 5). |
    | `LICENSING_RUNTIME_CACHE_TTL` | no | Mode B source cache TTL, seconds (default 300). |
    | `LICENSING_RATE_LIMIT_MAX` / `_WINDOW` | no | Hard per-key rate limit (default 60 / 60s). |
@@ -72,6 +68,13 @@ All tables use the `lic_` prefix (they do **not** touch the site's existing
    every project tied to them, its status, its price, and (once you've
    confirmed payment) can browse and download the sources.
 
+   To manage a client's portal access, send an admin `PATCH` request to
+   `/api/v1/licensing/admin/clients/{client_id}`. Set `"is_active": false`
+   to block access or `"is_active": true` to restore it. Set
+   `"revoke_portal_sessions": true` to require a new sign-in while leaving
+   the client active. After upgrading to versioned sessions, existing
+   portal users need to sign in again.
+
 ## Client portal & payment
 
 The portal is the client-facing half of the panel. Payment is **manual and
@@ -90,8 +93,7 @@ Notes:
 - **Confirming is a one-way door.** It sets `unlocked`, which is terminal —
   the server rejects any later attempt to suspend or revoke that license (see
   *License statuses*). Use "Отклонить заявку" if the money never showed up.
-- **Downloads require `unlocked`**, nothing less. A `pending` claim grants
-  nothing.
+- Source downloads require a local license with status `unlocked`.
 - **The portal respects module toggles**: a file disabled globally or for that
   license is absent from the listing *and* the ZIP, and can't be read by id.
 - Pending claims surface on the admin dashboard, so the webhook is a
@@ -109,24 +111,29 @@ existing `donations.amount` / `purchases.amount` convention.
 
 1. **Create a project** and upload its `.py` files (paths preserved, e.g.
    `economy/core.py`). Re-uploading a path bumps its version.
-2. **Create a client**, then **create a license** (client + project + plan) →
+2. **Create a client**, then **create a license** (client + project + plan + mode) →
    copy the key shown **once**.
 3. Hand the client the key; they drop it into `licensed_loader`.
 4. Manage over time: toggle individual modules per license, suspend/revoke
    instantly, review access logs, act on security events. Move a license to
-   **`unlocked`** when you've delivered the code permanently — it then validates
-   forever as a final "delivered" marker.
+   **`unlocked`** to end expiry checks. Hardware binding and the selected mode
+   still apply.
+
+Use `local` for `/fetch` and source downloads, or `remote` for `/execute`.
+After upgrading to per-license modes, assign a mode to each existing license
+in the admin panel or with `PATCH /api/v1/licensing/admin/licenses/{license_id}/mode`.
+An existing license without a mode cannot fetch or execute code.
 
 ## License statuses
 
 - `active` — normal.
 - `suspended` — temporarily blocked (manual or auto). Reversible.
 - `revoked` — blocked, treated as permanent (needs a new license to restore).
-- `unlocked` — **delivered for good.** Validates permanently, ignoring expiry
-  and fingerprint; the server is no longer the gatekeeper. Manual, final,
+- `unlocked` — **delivered for good.** Ignores expiry. Fingerprint and mode
+  checks still apply. Manual, final,
   audit-only. **Enforced as terminal**: once set, the API rejects any status
   change with 409, so a delivered license can never be quietly suspended or
-  revoked. It also unlocks source download in the client portal.
+  revoked. It enables source download in the client portal for local licenses.
 
 Payment state (`payment_status`) is tracked *separately* from access status,
 because money and access are different questions: `none` → `unpaid` →
@@ -135,23 +142,30 @@ because money and access are different questions: `none` → `unpaid` →
 
 ## Security notes & limitations
 
-- **Mode B sandbox is intentionally simple.** `ThreadExecutor` bounds execution
-  by time but cannot force-kill a runaway thread and gives no memory isolation.
-  It runs the **owner's own** trusted code, so this is about resource
-  containment, not defending against hostile code. For sensitive workloads,
-  swap in `ProcessExecutor` (POSIX: separate process + hard kill + `resource`
-  limits) or a container/worker pool — the `Executor` protocol makes this a
-  one-line change. Mode B executions are serialised (natural package names are
-  process-global) and the mount is torn down after each call.
+- **Mode B runs trusted owner code.** A site administrator can upload and
+  replace Python sources and choose which licenses allow remote execution. A
+  license holder supplies arguments to exported functions. Treat Python
+  sources and dependencies as part of the backend's trusted code.
+- The worker receives a temporary directory, the Windows system directory when
+  required, and standard input/output descriptors. On Linux it also receives
+  CPU, address-space, file-size, and descriptor limits, and core dumps are
+  disabled. The API terminates the POSIX process group and reaps its direct
+  worker at completion, timeout, or cancellation. On Windows only the direct
+  worker is terminated.
+- The worker runs as the API user, with that user's filesystem, network and
+  process permissions. Processes that detach from its group fall outside the
+  group cleanup. An external code contribution requires operator review before
+  enabling Mode B. Supporting unreviewed sources requires a separate worker
+  identity or container with private mounts and PID namespace, network denied
+  by default, and process and resource quotas for the whole worker.
 - **License keys** are stored as SHA-256 hash + last 4 chars only; the plaintext
   is shown once at creation. The client sends the key on each request, so the
   server can verify (hash compare) and derive the Mode A transport key without
   ever persisting the plaintext.
-- **Anomaly detection is per-process** (in-memory windows). Enforcement (the
-  persisted license status) is authoritative across workers, so an auto-suspend
-  still takes effect on the next request everywhere; only the *detection*
-  thresholds are per-worker. For multi-worker precision, back the counters with
-  Redis.
+- **Anomaly detection uses Redis when configured.** Workers share sliding
+  windows with automatic expiry. The memory backend expires idle windows and
+  retains up to 4096 license keys per worker. The persisted license status
+  enforces suspensions across workers in both configurations.
 - This is IP protection, not DRM against a determined reverse-engineer with the
   machine — as the task states. The value is the instant kill switch and the
   audit trail.
