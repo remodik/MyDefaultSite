@@ -84,9 +84,19 @@ jobs:
           PYTHON
           node -p "require('./vercel.json').installCommand" | sh -e
           node -p "require('./vercel.json').buildCommand" | sh -e
-          diff -u <(printf 'assets\nindex.html\n') <(ls -A dist)
+          diff -u <(printf '_headers\nassets\nindex.html\n') <(LC_ALL=C ls -A dist)
           test -s dist/assets/js/vendor/file-tree.js
+          test -s dist/assets/js/vendor/vault-editor.js
+          test -s dist/assets/js/vendor/vault-force.js
           test -z "$(find dist \( -name '.env*' -o -name backend -o -name alembic -o -name scripts -o -name licensed_loader -o -name Dockerfile -o -name pyproject.toml \) -print)"
+      - name: Run frontend regressions in Chromium
+        working-directory: frontend
+        env:
+          TEST_BACKEND_PYTHON: ${{ github.workspace }}/.venv/bin/python
+        run: |
+          node --test tests/*.test.mjs
+          node_modules/.bin/playwright install --with-deps chromium
+          node_modules/.bin/playwright test
 
   docker:
     runs-on: ubuntu-latest

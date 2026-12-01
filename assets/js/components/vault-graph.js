@@ -1,7 +1,7 @@
 let library;
 
 export async function drawGraph(host, graph, active, open, options = {}) {
-    const d3 = await (library ??= import('https://esm.sh/d3-force@3.0.0'));
+    const d3 = await (library ??= import('../vendor/vault-force.js'));
     const { controls, onSelect, size } = options;
     const width = size?.width || 480;
     const height = size?.height || 300;

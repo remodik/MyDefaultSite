@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { buildSync } = require("../frontend/node_modules/esbuild");
+const { headers: deploymentHeaders } = require("../vercel.json");
 
 const root = path.join(__dirname, "..");
 const dist = path.join(root, "dist");
@@ -37,18 +38,42 @@ fs.cpSync(assetsPath, path.join(dist, "assets"), {
     },
 });
 fs.writeFileSync(path.join(dist, "index.html"), builtHtml);
-buildSync({
-    absWorkingDir: path.join(root, "frontend"),
-    stdin: {
-        contents: 'export { FileTree, prepareFileTreeInput, themeToTreeStyles } from "@pierre/trees";',
-        resolveDir: path.join(root, "frontend"),
-    },
-    bundle: true,
-    format: "esm",
-    minify: true,
-    outfile: path.join(dist, "assets", "js", "vendor", "file-tree.js"),
-    legalComments: "linked",
+const cloudflareHeaders = deploymentHeaders.map(({ source, headers }) => {
+    const pattern = source.replace("/(.*)", "/*").replace("/:path*", "/*");
+    const lines = headers.map(({ key, value }) => `  ${key}: ${value}`);
+    return [pattern, ...lines].join("\n");
 });
+fs.writeFileSync(path.join(dist, "_headers"), cloudflareHeaders.join("\n\n") + "\n");
+const vendorModules = {
+    "file-tree": 'export { FileTree, prepareFileTreeInput, themeToTreeStyles } from "@pierre/trees";',
+    "vault-editor": [
+        'export { basicSetup } from "codemirror";',
+        'export { EditorState } from "@codemirror/state";',
+        'export { EditorView } from "@codemirror/view";',
+        'export { markdown } from "@codemirror/lang-markdown";',
+        'export { oneDark } from "@codemirror/theme-one-dark";',
+    ].join("\n"),
+    "vault-force": 'export * from "d3-force";',
+};
+const vaultPackages = new Set();
+for (const [name, contents] of Object.entries(vendorModules)) {
+    const result = buildSync({
+        absWorkingDir: path.join(root, "frontend"),
+        stdin: { contents, resolveDir: path.join(root, "frontend") },
+        bundle: true,
+        format: "esm",
+        minify: true,
+        outfile: path.join(dist, "assets", "js", "vendor", `${name}.js`),
+        legalComments: "linked",
+        metafile: true,
+    });
+    if (name.startsWith("vault-")) {
+        for (const input of Object.keys(result.metafile.inputs)) {
+            const packageName = input.match(/^node_modules\/((?:@[^/]+\/)?[^/]+)\//)?.[1];
+            if (packageName) vaultPackages.add(packageName);
+        }
+    }
+}
 const notices = [
     "@pierre/trees/LICENSE.md",
     "@pierre/trees/NOTICE.md",
@@ -59,4 +84,10 @@ fs.writeFileSync(
     path.join(dist, "assets", "js", "vendor", "file-tree-notices.txt"),
     notices.map((name) => `${name}\n\n${fs.readFileSync(path.join(dependencies, name), "utf8")}`).join("\n\n"),
 );
+const vaultNotices = [...vaultPackages].sort().flatMap((name) => {
+    const directory = path.join(dependencies, name);
+    return fs.readdirSync(directory).filter((file) => /^LICENSE(?:\.|$)/i.test(file)).map((file) =>
+        `${name}/${file}\n\n${fs.readFileSync(path.join(directory, file), "utf8")}`);
+});
+fs.writeFileSync(path.join(dist, "assets", "js", "vendor", "vault-notices.txt"), vaultNotices.join("\n\n"));
 console.log("Built public frontend in dist/");

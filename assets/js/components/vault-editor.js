@@ -1,34 +1,11 @@
-// Редактор исходника заметки: CodeMirror 6 как ES-модули с CDN, без сборки.
-//
-// Все пакеты берутся с esm.sh и закрепляют общие @codemirror/state и
-// @codemirror/view через ?deps: два экземпляра state на странице ломают
-// CodeMirror («Unrecognized extension value»). Если CDN недоступен или
-// загрузка затянулась, редактор откатывается на обычный <textarea> —
-// править заметки можно в любом случае.
-
-const STATE = '@codemirror/state@6.7.6';
-const VIEW = '@codemirror/view@6.43.15';
-const DEPS = `?deps=${STATE},${VIEW}`;
-const CDN = 'https://esm.sh';
+// CodeMirror загружается из локальной сборки. При сбое используется textarea.
 const LOAD_TIMEOUT_MS = 10000;
 
 let modulesPromise = null;
 
 function loadCodeMirror() {
     if (!modulesPromise) {
-        modulesPromise = Promise.all([
-            import(`${CDN}/codemirror@6.0.2${DEPS}`),
-            import(`${CDN}/${STATE}`),
-            import(`${CDN}/${VIEW}`),
-            import(`${CDN}/@codemirror/lang-markdown@6.5.2${DEPS}`),
-            import(`${CDN}/@codemirror/theme-one-dark@6.1.3${DEPS}`),
-        ]).then(([core, state, view, markdown, theme]) => ({
-            basicSetup: core.basicSetup,
-            EditorState: state.EditorState,
-            EditorView: view.EditorView,
-            markdown: markdown.markdown,
-            oneDark: theme.oneDark,
-        }));
+        modulesPromise = import('../vendor/vault-editor.js');
         modulesPromise.catch(() => { modulesPromise = null; });
     }
     return modulesPromise;

@@ -9,6 +9,7 @@
 /.idea
 /.venv
 /frontend/node_modules
+/frontend/test-results/
 /.claude
 /.codex/
 /backend/__pycache__
