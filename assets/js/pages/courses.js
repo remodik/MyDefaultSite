@@ -292,11 +292,17 @@ function showCourseModal(course = null) {
             if (!previewImg.isConnected) return;
             const url = coverInput.value.trim();
             const src = resolveApiUrl(url);
+            const href = src ? new URL(src, document.baseURI).href : '';
             previewWrap.classList.toggle('hidden', !url);
-            previewError.classList.toggle('hidden', !url || Boolean(src));
-            previewImg.classList.toggle('hidden', !src);
-            if (src) previewImg.src = src;
-            else previewImg.removeAttribute('src');
+            if (href.startsWith('https://') || href.startsWith('http://')) {
+                previewError.classList.add('hidden');
+                previewImg.classList.remove('hidden');
+                previewImg.src = href;
+            } else {
+                previewError.classList.toggle('hidden', !url);
+                previewImg.classList.add('hidden');
+                previewImg.removeAttribute('src');
+            }
         };
         previewImg.addEventListener('error', () => {
             if (!previewImg.isConnected || !previewImg.hasAttribute('src')) return;

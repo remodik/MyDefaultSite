@@ -79,12 +79,14 @@ def _save_screenshot(file: BinaryIO, log_id: int) -> None:
             path.unlink(missing_ok=True)
 
 
-def _safe_screenshot_path(root: Path, relative: Path) -> Path:
+def _safe_screenshot_path(root: Path, relative: Path) -> str:
     try:
-        base = root.resolve()
-        path = base / relative
-        if path.is_relative_to(base) and path.resolve() == path and path.is_file():
-            return path
+        base = os.path.realpath(root)
+        path = os.path.join(base, relative)
+        resolved = os.path.realpath(path)
+        if not resolved.startswith(base + os.sep) or resolved != path or not os.path.isfile(resolved):
+            raise HTTPException(status_code=404, detail="Скриншот не найден")
+        return resolved
     except (OSError, RuntimeError, ValueError):
         pass
     raise HTTPException(status_code=404, detail="Скриншот не найден")
@@ -96,7 +98,7 @@ def _read_legacy_screenshot(log_id: int, relative: str) -> bytes:
         raise HTTPException(status_code=404, detail="Скриншот не найден")
     path = _safe_screenshot_path(LEGACY_SCREENSHOTS_DIR, path)
     try:
-        with path.open("rb") as file:
+        with open(path, "rb") as file:
             if os.fstat(file.fileno()).st_size > MAX_SCREENSHOT_BYTES:
                 raise HTTPException(status_code=413, detail="Файл слишком большой")
             image = _prepare_screenshot(file)
@@ -380,12 +382,12 @@ def attach_routes(app) -> None:
         if not log or not log.screenshot_url or (log.user_id != current_user.id and current_user.role != "admin"):
             raise HTTPException(status_code=404, detail="Скриншот не найден")
 
-        if log.screenshot_url == _screenshot_url(log_id):
-            path = _safe_screenshot_path(SCREENSHOTS_DIR, Path(f"{log_id}.png"))
+        if log.screenshot_url == _screenshot_url(log.id):
+            path = _safe_screenshot_path(SCREENSHOTS_DIR, Path(f"{log.id}.png"))
             return FileResponse(path, media_type="image/png", headers=SCREENSHOT_HEADERS)
         if log.screenshot_url.startswith(LEGACY_SCREENSHOT_PREFIX):
             relative = log.screenshot_url.removeprefix(LEGACY_SCREENSHOT_PREFIX)
-            png = await asyncio.to_thread(_read_legacy_screenshot, log_id, relative)
+            png = await asyncio.to_thread(_read_legacy_screenshot, log.id, relative)
             return Response(png, media_type="image/png", headers=SCREENSHOT_HEADERS)
         raise HTTPException(status_code=404, detail="Скриншот не найден")
 

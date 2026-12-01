@@ -141,6 +141,13 @@ async def test_screenshot_is_reencoded_and_requires_owner_or_admin(upload_api):
         assert fetched.headers["content-type"] == "image/png"
         assert "no-store" in fetched.headers["cache-control"]
 
+    private = routers.SCREENSHOTS_DIR / "1.png"
+    other_file = private.with_name("unrelated.png")
+    other_file.write_bytes(stored)
+    private.unlink()
+    private.symlink_to(other_file)
+    assert (await client.get(SCREENSHOT_PATH, headers=bearer("owner"))).status_code == 404
+
 
 async def test_legacy_screenshot_is_private_and_traversal_is_rejected(upload_api, tmp_path):
     client, sessions = upload_api
@@ -165,7 +172,15 @@ async def test_legacy_screenshot_is_private_and_traversal_is_rejected(upload_api
     with Image.open(BytesIO(response.content)) as image:
         assert image.format == "PNG"
 
-    for relative in (f"../{filename}", f"symlink/{filename}"):
+    (root / "owner").mkdir()
+    (root / "owner" / filename).write_bytes(jpeg())
+    await set_screenshot(f"owner/{filename}")
+    assert (await client.get(SCREENSHOT_PATH, headers=bearer("owner"))).status_code == 200
+
+    sibling = root.with_name("legacy-other")
+    sibling.mkdir()
+    (sibling / filename).write_bytes(jpeg())
+    for relative in (f"../{filename}", f"../legacy-other/{filename}", f"symlink/{filename}"):
         await set_screenshot(relative)
         assert (await client.get(SCREENSHOT_PATH, headers=bearer("owner"))).status_code == 404
 
