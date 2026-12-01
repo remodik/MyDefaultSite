@@ -39,6 +39,10 @@ def watch_mode() -> str:
     return mode if mode in {"auto", "poll", "off"} else "auto"
 
 
+def enabled() -> bool:
+    return os.getenv("VAULT_ENABLED", "true").strip().lower() not in {"false", "off", "0"}
+
+
 def poll_interval() -> float:
     return max(1.0, float(_int_env("VAULT_POLL_INTERVAL", 5)))
 

@@ -1,6 +1,15 @@
 import { vaultApi } from './vault-api.js';
 
 const MERMAID_URL = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.esm.min.mjs';
+const PREVIEW_DATA_ATTRIBUTES = {
+    'data-note': 'a, .vault-embed',
+    'data-target': 'a',
+    'data-tag': 'a',
+    'data-heading-target': 'a',
+    'data-heading': 'h1, h2, h3, h4, h5, h6',
+    'data-vault-src': 'img',
+    'data-callout': 'details, div',
+};
 
 let mermaidPromise = null;
 let mermaidCounter = 0;
@@ -48,7 +57,7 @@ function highlightCode(root) {
     });
 }
 
-async function renderMermaid(root) {
+async function renderMermaid(root, signal) {
     const blocks = [...root.querySelectorAll('pre > code.language-mermaid')];
     if (!blocks.length) return;
     let mermaid;
@@ -59,12 +68,13 @@ async function renderMermaid(root) {
     }
     for (const code of blocks) {
         const pre = code.parentElement;
-        if (!pre || !pre.isConnected) continue;
+        if (signal.aborted || !pre || !root.contains(pre)) continue;
         const holder = document.createElement('div');
         holder.className = 'vault-mermaid';
         try {
             mermaidCounter += 1;
             const { svg } = await mermaid.render(`vault-mermaid-${mermaidCounter}`, code.textContent);
+            if (signal.aborted || !root.contains(pre)) return;
             const fragment = window.DOMPurify.sanitize(svg, {
                 USE_PROFILES: { svg: true, svgFilters: true },
                 RETURN_DOM_FRAGMENT: true,
@@ -72,18 +82,23 @@ async function renderMermaid(root) {
             holder.append(fragment);
             if (holder.querySelector('svg')) pre.replaceWith(holder);
         } catch {
-            pre.classList.add('vault-mermaid-error');
+            if (!signal.aborted && root.contains(pre)) pre.classList.add('vault-mermaid-error');
         }
     }
 }
 
-function loadImages(root, objectUrls) {
+function loadImages(root, objectUrls, signal) {
     root.querySelectorAll('img[data-vault-src]').forEach(async (img) => {
         try {
-            const url = await vaultApi.fileUrl(img.dataset.vaultSrc);
-            objectUrls.push(url);
-            if (img.isConnected) img.src = url;
+            const url = await vaultApi.fileUrl(img.dataset.vaultSrc, signal);
+            if (signal.aborted || !root.contains(img)) {
+                URL.revokeObjectURL(url);
+                return;
+            }
+            objectUrls.add(url);
+            img.src = url;
         } catch {
+            if (signal.aborted || !root.contains(img)) return;
             img.classList.add('is-broken');
             img.alt = `${img.alt || img.dataset.vaultSrc} (не загружено)`;
         }
@@ -111,24 +126,47 @@ export function renderPreview(container, html) {
         container.textContent = html;
         return () => {};
     }
-    container.replaceChildren(purifier.sanitize(html, {
+    const fragment = purifier.sanitize(html, {
         USE_PROFILES: { html: true },
-        FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'button', 'select'],
-        FORBID_ATTR: ['style'],
+        FORBID_TAGS: ['style', 'form', 'textarea', 'button', 'select'],
+        FORBID_ATTR: ['style', 'id', 'name'],
+        ALLOW_DATA_ATTR: false,
+        ADD_ATTR: Object.keys(PREVIEW_DATA_ATTRIBUTES),
         RETURN_DOM_FRAGMENT: true,
-    }));
-    const objectUrls = [];
+    });
+    for (const [attribute, allowedElements] of Object.entries(PREVIEW_DATA_ATTRIBUTES)) {
+        fragment.querySelectorAll(`[${attribute}]`).forEach((element) => {
+            if (!element.matches(allowedElements)) element.removeAttribute(attribute);
+        });
+    }
+    fragment.querySelectorAll('input').forEach((input) => {
+        if (input.type !== 'checkbox' || !input.classList.contains('task-list-item-checkbox')) {
+            input.remove();
+            return;
+        }
+        for (const attribute of input.getAttributeNames()) {
+            if (!['class', 'type', 'checked', 'disabled'].includes(attribute)) input.removeAttribute(attribute);
+        }
+        input.disabled = true;
+    });
+    container.replaceChildren(fragment);
+    const objectUrls = new Set();
+    const controller = new AbortController();
     renderMath(container);
     highlightCode(container);
     decorateLinks(container);
-    loadImages(container, objectUrls);
-    renderMermaid(container);
-    return () => objectUrls.forEach((url) => URL.revokeObjectURL(url));
+    loadImages(container, objectUrls, controller.signal);
+    void renderMermaid(container, controller.signal);
+    return () => {
+        controller.abort();
+        objectUrls.forEach((url) => URL.revokeObjectURL(url));
+        objectUrls.clear();
+    };
 }
 
 /** Прокручивает предпросмотр к заголовку по его slug. */
 export function scrollToHeading(container, slug) {
-    if (!slug) return false;
+    if (!container || !slug) return false;
     const target = [...container.querySelectorAll('[data-heading]')].find(
         (el) => el.dataset.heading === slug && !el.closest('.vault-embed'),
     );

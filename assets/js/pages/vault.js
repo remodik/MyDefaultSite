@@ -1,3 +1,4 @@
+import { getUser } from '../auth.js';
 import { graphDialogMarkup, openGraphDialog } from '../components/vault-graph-dialog.js';
 import { openVaultSettings } from '../components/vault-settings.js';
 import { openVaultHistory } from '../components/vault-history.js';
@@ -7,7 +8,7 @@ import { vaultApi, VaultApiError } from '../components/vault-api.js';
 import { renderPreview, scrollToHeading } from '../components/vault-preview.js';
 import { createEditor } from '../components/vault-editor.js';
 import { showModal, closeModal, confirmModal } from '../components/modal.js';
-import { showToast, escapeHtml, debounce } from '../utils.js';
+import { showToast, escapeHtml } from '../utils.js';
 
 const STYLE_ID = 'vault-styles';
 const AUTOSAVE_MS = 1500;
@@ -15,7 +16,7 @@ const LS_LAST = 'vault_last_note';
 const LS_MODE = 'vault_mode';
 const LS_COLLAPSED = 'vault_collapsed_folders';
 
-const state = {
+const newView = () => ({
     notes: [],
     tags: [],
     filter: { q: '', tag: '' },
@@ -27,11 +28,15 @@ const state = {
     mode: 'preview',
     view: 'note',
     editor: null,
+    editorLoad: null,
     cleanupPreview: null,
     saveTimer: null,
     mounted: false,
     openSeq: 0,
-};
+    owner: getUser()?.id,
+});
+let state = newView();
+const pendingDrafts = new Map();
 
 let root = null;
 let stream;
@@ -39,6 +44,7 @@ let graphStop;
 let closeVaultModal;
 let graphSeq = 0;
 let refreshTimer;
+let searchTimer;
 let listSeq = 0;
 const listeners = [];
 
@@ -296,6 +302,8 @@ async function loadList() {
 // ── заметка ─────────────────────────────────────────────────────────────────
 
 function disposeBody() {
+    state.editorLoad?.abort();
+    state.editorLoad = null;
     if (state.cleanupPreview) {
         state.cleanupPreview();
         state.cleanupPreview = null;
@@ -376,14 +384,17 @@ async function watchVault(signal) {
     while (!signal.aborted) {
         try {
             await vaultApi.events(signal, () => {
+                if (signal.aborted) return;
                 clearTimeout(refreshTimer);
                 refreshTimer = setTimeout(async () => {
                     if (signal.aborted) return;
                     void loadList();
                     const old = state.current;
                     if (old && !state.dirty && !state.saving) {
+                        const oldHash = old.hash;
                         const fresh = await vaultApi.readNote(old.path).catch(error => {
-                            if (error.status === 404 && old === state.current && !state.dirty && !signal.aborted) {
+                            if (error.status === 404 && old === state.current && old.hash === oldHash
+                                && !state.dirty && !state.saving && !signal.aborted) {
                                 state.current = null;
                                 renderBar();
                                 renderEmpty('Заметка была перемещена или удалена.');
@@ -391,7 +402,8 @@ async function watchVault(signal) {
                             }
                             return null;
                         });
-                        if (fresh && !signal.aborted && old === state.current && !state.dirty && !state.saving) {
+                        if (fresh && !signal.aborted && old === state.current && old.hash === oldHash
+                            && !state.dirty && !state.saving) {
                             state.current = fresh;
                             renderOutgoing();
                             if (state.mode === 'preview' || fresh.hash !== old.hash) {
@@ -406,7 +418,17 @@ async function watchVault(signal) {
         } catch (error) {
             if (error.status === 401 || error.status === 403) return;
         }
-        if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 2500));
+        if (!signal.aborted) {
+            await new Promise((resolve) => {
+                const done = () => {
+                    clearTimeout(timer);
+                    signal.removeEventListener('abort', done);
+                    resolve();
+                };
+                const timer = setTimeout(done, 2500);
+                signal.addEventListener('abort', done, { once: true });
+            });
+        }
     }
 }
 
@@ -463,21 +485,29 @@ async function renderBody() {
     disposeBody();
 
     if (state.mode === 'source') {
+        const view = state;
+        const controller = new AbortController();
+        view.editorLoad = controller;
         body.innerHTML = '<div class="vault-editor" id="vault-editor"><p class="vault-muted vault-pad">Загрузка редактора…</p></div>';
         const editorHost = $('#vault-editor');
         const editor = await createEditor(editorHost, {
             doc: state.draft ?? note.content,
+            signal: controller.signal,
             onChange: (text) => {
-                state.draft = text;
-                state.dirty = text !== state.current?.content;
-                if (state.dirty) {
+                if (!view.mounted || controller.signal.aborted) return;
+                view.draft = text;
+                view.dirty = text !== view.current?.content;
+                if (view.dirty) {
                     setStatus('dirty', 'Не сохранено');
                     scheduleSave();
+                } else if (!view.saving) {
+                    clearTimeout(view.saveTimer);
+                    setStatus('saved', '');
                 }
             },
         });
-        if (editorHost !== $('#vault-editor') || !state.mounted || state.mode !== 'source') {
-            editor.destroy();  // пока редактор грузился, открыли другую заметку
+        if (controller.signal.aborted) {
+            editor?.destroy();
             return;
         }
         state.editor = editor;
@@ -489,24 +519,44 @@ async function renderBody() {
 }
 
 async function openNote(path, { push = true, heading = null } = {}) {
-    await flushSave();
-    if (state.dirty) return;
-    const seq = ++state.openSeq;
+    const view = state;
+    const seq = ++view.openSeq;
+    const active = () => view.mounted && seq === view.openSeq;
+    await flushSave(view);
+    if (!active() || view.dirty) return;
+    const key = draftKey(view, path);
+    const pending = pendingDrafts.get(key);
+    if (pending) await pending.done;
+    if (!active()) return;
     let note;
     try {
         note = await vaultApi.readNote(path);
     } catch (error) {
-        if (seq !== state.openSeq) return;
+        if (!active()) return;
         showToast(error.status === 404 ? `Заметка не найдена: ${path}` : errorText(error), 'error');
         return;
     }
-    if (seq !== state.openSeq || !state.mounted) return;
+    if (!active()) return;
 
     state.current = note;
     state.draft = null;
     state.dirty = false;
     hideBanner();
     setStatus('saved', '');
+    if (pending && pendingDrafts.get(key) === pending) {
+        pendingDrafts.delete(key);
+        const draft = pending.view.draft;
+        if (pending.view.dirty && draft !== note.content) {
+            view.draft = draft;
+            view.dirty = true;
+            view.mode = 'source';
+            if (note.hash !== pending.view.current.hash) showConflict(note.hash);
+            else {
+                setStatus('dirty', 'Не сохранено');
+                scheduleSave();
+            }
+        }
+    }
     try { localStorage.setItem(LS_LAST, note.path); } catch { /* не критично */ }
     if (push) {
         const url = noteHref(note.path) + (heading ? `#${encodeURIComponent(heading)}` : '');
@@ -516,9 +566,10 @@ async function openNote(path, { push = true, heading = null } = {}) {
     renderOutgoing();
     void refreshLinks();
     await renderBody();
+    if (!active()) return;
     setPane('note');
     if (heading && state.mode === 'preview') {
-        requestAnimationFrame(() => scrollToHeading($('#vault-preview'), heading));
+        requestAnimationFrame(() => { if (active()) scrollToHeading($('#vault-preview'), heading); });
     } else {
         $('#vault-body')?.scrollTo?.(0, 0);
     }
@@ -534,43 +585,59 @@ async function reloadCurrent() {
 
 // ── сохранение ──────────────────────────────────────────────────────────────
 
-function scheduleSave() {
-    clearTimeout(state.saveTimer);
-    state.saveTimer = setTimeout(() => { flushSave(); }, AUTOSAVE_MS);
+function draftKey(view, path) {
+    return JSON.stringify([view.owner, path]);
 }
 
-async function flushSave() {
-    clearTimeout(state.saveTimer);
-    if (state.saving) await state.saving.catch(() => {});
-    if (!state.current || !state.dirty || state.conflict) return;
+function scheduleSave() {
+    const view = state;
+    clearTimeout(view.saveTimer);
+    view.saveTimer = setTimeout(() => { if (view.mounted) void flushSave(view); }, AUTOSAVE_MS);
+}
 
-    const note = state.current;
-    const text = state.draft ?? note.content;
-    setStatus('saving', 'Сохранение…');
-    state.saving = vaultApi.saveNote(note.path, text, note.hash);
+async function flushSave(view = state, drain = false) {
+    clearTimeout(view.saveTimer);
+    if (view.saving && !await view.saving) return;
+    while (view.current && view.dirty && !view.conflict && getUser()?.id === view.owner) {
+        if (view.saving) return view.saving;
+        view.saving = Promise.resolve().then(() => saveDraft(view));
+        if (!await view.saving || !drain) return;
+    }
+}
+
+async function saveDraft(view) {
+    const note = view.current;
+    const text = view.draft ?? note.content;
+    if (view.mounted) setStatus('saving', 'Сохранение…');
     try {
-        const result = await state.saving;
-        // Сохранялась именно эта заметка? За время запроса могли открыть другую.
-        if (state.current === note) {
+        const result = await vaultApi.saveNote(note.path, text, note.hash);
+        if (view.current === note) {
             note.hash = result.hash;
             note.content = text;
-            state.dirty = (state.draft ?? text) !== text;
-            setStatus(state.dirty ? 'dirty' : 'saved', state.dirty ? 'Не сохранено' : 'Сохранено');
-            if (state.dirty) scheduleSave();
+            view.dirty = (view.draft ?? text) !== text;
+            if (view.mounted) {
+                setStatus(view.dirty ? 'dirty' : 'saved', view.dirty ? 'Не сохранено' : 'Сохранено');
+                if (view.dirty) scheduleSave();
+            }
         }
+        return true;
     } catch (error) {
-        if (state.current !== note) return;
-        if (error.status === 409) {
-            showConflict(error.data?.current_hash);
-        } else {
-            setStatus('error', errorText(error));
+        if (view.current === note) {
+            if (error.status === 409) {
+                view.conflict = error.data?.current_hash || null;
+                if (view.mounted) showConflict(view.conflict);
+            } else if (view.mounted) {
+                setStatus('error', errorText(error));
+            }
         }
+        return false;
     } finally {
-        state.saving = null;
+        view.saving = null;
     }
 }
 
 async function setMode(mode) {
+    const view = state;
     if (!state.current || mode === state.mode) return;
     if (mode === 'preview') {
         // Предпросмотр рисует сервер: сохраняем правку и перечитываем HTML.
@@ -586,13 +653,14 @@ async function setMode(mode) {
     try { localStorage.setItem(LS_MODE, mode); } catch { /* не критично */ }
     renderBar();
     await renderBody();
-    state.editor?.focus();
+    if (view.mounted && view.mode === mode) view.editor?.focus();
 }
 
 // ── действия ────────────────────────────────────────────────────────────────
 
 function promptPath({ title, label, value, confirmText }, onSubmit) {
-    showModal({
+    const view = state;
+    const modalId = showModal({
         title,
         size: 'sm',
         content: `
@@ -608,14 +676,19 @@ function promptPath({ title, label, value, confirmText }, onSubmit) {
     });
     const input = document.getElementById('vault-prompt-input');
     const errorEl = document.getElementById('vault-prompt-error');
+    const cancel = () => {
+        if (document.getElementById(`modal-${modalId}`)) closeModal();
+    };
+    closeVaultModal = cancel;
     const submit = async () => {
+        if (!view.mounted || !input?.isConnected) return;
         const text = input.value.trim();
         if (!text) return;
         try {
             await onSubmit(text);
-            closeModal();
+            cancel();
         } catch (error) {
-            errorEl.textContent = errorText(error);
+            if (view.mounted && errorEl?.isConnected) errorEl.textContent = errorText(error);
         }
     };
     document.getElementById('vault-prompt-ok')?.addEventListener('click', submit);
@@ -623,18 +696,22 @@ function promptPath({ title, label, value, confirmText }, onSubmit) {
     input?.addEventListener('keydown', (event) => {
         if (event.key === 'Enter') submit();
     });
-    setTimeout(() => {
-        input?.focus();
-        input?.setSelectionRange(input.value.length, input.value.length);
-    }, 0);
+    queueMicrotask(() => {
+        if (!view.mounted || !input?.isConnected) return;
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+    });
 }
 
 async function createNote(path) {
+    const view = state;
     const result = await vaultApi.createNote(path, `# ${stem(path.replace(/\.md$/i, ''))}\n\n`);
+    if (!view.mounted) return;
     await loadList();
+    if (!view.mounted) return;
     state.mode = 'source';
     await openNote(result.path);
-    state.editor?.focus();
+    if (view.mounted) view.editor?.focus();
 }
 
 function newNoteDialog(suggested = '') {
@@ -648,6 +725,7 @@ function newNoteDialog(suggested = '') {
 }
 
 function renameDialog() {
+    const view = state;
     const note = state.current;
     if (!note) return;
     promptPath({
@@ -656,20 +734,25 @@ function renameDialog() {
         value: note.path.replace(/\.md$/i, ''),
         confirmText: 'Переместить',
     }, async (newPath) => {
-        await flushSave();
+        await flushSave(view);
+        if (!view.mounted || view.dirty || note !== view.current) return;
         const result = await vaultApi.moveNote(note.path, newPath);
+        if (!view.mounted) return;
         await loadList();
-        await openNote(result.new_path);
+        if (view.mounted) await openNote(result.new_path);
     });
 }
 
 function trashCurrent() {
+    const view = state;
     const note = state.current;
     if (!note) return;
-    confirmModal(`Перенести «${stem(note.path)}» в корзину (.trash)?`, async () => {
+    const modalId = confirmModal(`Перенести «${stem(note.path)}» в корзину (.trash)?`, async () => {
+        await flushSave(view);
+        if (!view.mounted || view.dirty || note !== view.current) return;
         try {
-            state.dirty = false;
             await vaultApi.trashNote(note.path);
+            if (!view.mounted || note !== view.current) return;
             state.current = null;
             try { localStorage.removeItem(LS_LAST); } catch { /* не критично */ }
             history.replaceState({ path: '/vault' }, '', '/vault');
@@ -679,9 +762,12 @@ function trashCurrent() {
             setPane('list');
             await loadList();
         } catch (error) {
-            showToast(errorText(error), 'error');
+            if (view.mounted) showToast(errorText(error), 'error');
         }
     });
+    closeVaultModal = () => {
+        if (document.getElementById(`modal-${modalId}`)) closeModal();
+    };
 }
 
 function setTagFilter(tag) {
@@ -745,13 +831,9 @@ export async function mount() {
     ensureStyles();
     root = document.getElementById('vault');
     if (!root) return;
-    state.mounted = true;
-    state.notes = [];
-    state.current = null;
-    state.draft = null;
-    state.dirty = false;
-    state.conflict = null;
-    state.view = 'note';
+    const view = newView();
+    state = view;
+    view.mounted = true;
     try { state.mode = localStorage.getItem(LS_MODE) === 'source' ? 'source' : 'preview'; } catch { state.mode = 'preview'; }
 
     // Vault занимает всю высоту рабочей области: прокручиваются панели, а не страница.
@@ -811,10 +893,15 @@ export async function mount() {
     }
     stream = new AbortController();
     void watchVault(stream.signal);
-    on($('#vault-search'), 'input', debounce((event) => {
-        state.filter.q = event.target.value.trim();
-        loadList();
-    }, 250));
+    on($('#vault-search'), 'input', (event) => {
+        const query = event.target.value.trim();
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(() => {
+            if (!view.mounted) return;
+            view.filter.q = query;
+            void loadList();
+        }, 250);
+    });
     on($('#vault-tree'), 'toggle', (event) => {
         const folder = event.target.closest?.('.vault-folder');
         if (!folder) return;
@@ -828,13 +915,18 @@ export async function mount() {
         if (document.visibilityState === 'hidden') flushSave();
     });
     on(window, 'pagehide', () => { flushSave(); });
+    on(window, 'beforeunload', (event) => {
+        if (!view.dirty && !view.saving) return;
+        event.preventDefault();
+        event.returnValue = '';
+    });
 
     renderBar();
     renderOutgoing();
     void refreshLinks();
     renderEmpty('Выберите заметку слева или создайте новую.');
     await loadList();
-    if (!state.mounted) return;
+    if (!view.mounted) return;
 
     let target = params.get('note');
     if (!target && !state.filter.tag) {
@@ -842,7 +934,8 @@ export async function mount() {
         if (target && !state.notes.some((note) => note.path === target)) target = null;
     }
     if (target) {
-        const heading = decodeURIComponent(window.location.hash.replace(/^#/, '')) || null;
+        let heading = null;
+        try { heading = decodeURIComponent(window.location.hash.slice(1)) || null; } catch { }
         await openNote(target, { push: false, heading });
     } else if (params.get('create')) {
         newNoteDialog(params.get('create'));
@@ -850,19 +943,28 @@ export async function mount() {
 }
 
 export function unmount() {
+    const view = state;
+    view.mounted = false;
     if ($('#vault-graph-dialog')?.open) $('#vault-graph-dialog').close();
     stream?.abort();
     closeVaultModal?.();
     closeVaultModal = null;
     clearTimeout(refreshTimer);
+    clearTimeout(searchTimer);
     graphSeq++;
     listSeq++;
     graphStop?.();
     graphStop = null;
-    flushSave();
-    state.mounted = false;
-    state.openSeq += 1;
-    clearTimeout(state.saveTimer);
+    view.openSeq += 1;
+    clearTimeout(view.saveTimer);
+    if (view.current && (view.dirty || view.saving)) {
+        const key = draftKey(view, view.current.path);
+        const pending = { view, done: flushSave(view, true) };
+        pendingDrafts.set(key, pending);
+        void pending.done.then(() => {
+            if (!view.dirty && pendingDrafts.get(key) === pending) pendingDrafts.delete(key);
+        });
+    }
     while (listeners.length) listeners.pop()();
     disposeBody();
     document.getElementById('ide-page')?.classList.remove('vault-host');

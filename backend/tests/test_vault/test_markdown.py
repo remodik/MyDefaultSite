@@ -168,7 +168,7 @@ def test_gfm_tables_tasks_strikethrough_and_math():
         "| a | b |\n|:--|--:|\n| 1 | 2 |\n\n- [ ] todo\n- [x] done\n\n~~gone~~ $a_b$\n\n$$\nx^2\n$$\n"
     ).html
 
-    assert "<table>" in html and 'style="text-align:right"' in html
+    assert "<table>" in html and 'class="vault-align-right"' in html and 'class="vault-align-left"' in html
     assert html.count('type="checkbox"') == 2 and 'checked="checked"' in html
     assert "<s>gone</s>" in html
     assert '<span class="math math-inline">a_b</span>' in html  # подчёркивание не стало <em>
@@ -192,14 +192,18 @@ def test_html_is_sanitized():
         "<script>alert(1)</script>\n\n<iframe src='https://evil.example'></iframe>\n\n"
         '<b onclick="steal()">bold</b> <a href="javascript:alert(1)">x</a> '
         '<img src="x" onerror="steal()"> <input type="text" value="q"> '
-        '<div style="position:fixed" id="app">d</div> <form action="/x"><button>go</button></form>\n\n'
+        '<div style="position:fixed" id="app" data-mode="source">d</div> '
+        '<a href="#" data-conflict="overwrite" data-note="../Private.md">a</a> '
+        '<img data-vault-src="../other.png" data-pane-btn="list"> '
+        '<form action="/x"><button>go</button></form>\n\n'
         "[click](javascript:alert(1)) [data](data:text/html,x)\n"
     ).html
 
     # Отклонённые markdown-ссылки остаются видимым текстом — это безопасно;
     # важно, что опасная схема не попала ни в один атрибут.
     for forbidden in ("<script", "<iframe", "onclick", "onerror", 'href="javascript', 'href="data:', "<form",
-                      "<button", "position:fixed", 'id="app"', 'type="text"', "steal()"):
+                      "<button", "position:fixed", 'id="app"', 'type="text"', "steal()", "data-mode",
+                      "data-conflict", "data-note", "data-vault-src", "data-pane-btn"):
         assert forbidden not in html, forbidden
     assert "<b>bold</b>" in html
 

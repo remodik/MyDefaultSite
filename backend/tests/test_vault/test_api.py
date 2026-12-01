@@ -274,8 +274,13 @@ def test_mcp_write_scope_audit_and_revocation(client, admin, plain_user):
     assert client.post(decision, headers=admin, json={"approved": True, "expected_hash": current["hash"]}).status_code == 409
     assert client.get("/api/vault/notes/agent/integration", headers=admin).json()["content"] == "newer"
 
+    waiting = _tool(client, headers, "create_note", path="private/revoked", content="never written")["structuredContent"]
     assert client.delete(f"/api/vault/tokens/{token['id']}", headers=admin).status_code == 200
     assert client.post("/mcp", headers=headers).status_code == 401
+    decision = f"/api/vault/pending/{waiting['request_id']}/decision"
+    assert client.post(decision, headers=admin, json={"approved": True}).status_code == 409
+    assert client.get("/api/vault/notes/private/revoked", headers=admin).status_code == 404
+    assert all(row["id"] != waiting["request_id"] for row in client.get("/api/vault/settings", headers=admin).json()["pending"])
 
 
 def test_mcp_read_only_and_symlink(client, admin):
@@ -287,3 +292,21 @@ def test_mcp_read_only_and_symlink(client, admin):
     (root / "private-link.md").write_text("private")
     (root / "reader" / "alias.md").symlink_to(root / "private-link.md")
     assert _tool(client, headers, "read_note", path="reader/alias")["isError"]
+
+
+def test_mcp_backlinks_and_search_are_scoped_to_literal_folder_prefixes(client, admin):
+    _, headers = _agent(client, admin, scope="read-only", prefixes=("scope_%",))
+    for path, content in (
+        ("scope_%/Target", "visible"),
+        ("scope_%/VisibleLink", "unique prefix phrase [[scope_%/Target]]"),
+        ("scope_x/HiddenLink", "unique prefix phrase [[scope_%/Target]]"),
+        ("Scope_%/PrivateCase", "hidden by case"),
+    ):
+        response = client.post("/api/vault/notes", headers=admin, json={"path": path, "content": content})
+        assert response.status_code == 201
+    backlinks = _tool(client, headers, "list_backlinks", path="scope_%/Target")["structuredContent"]["result"]
+    assert [row["path"] for row in backlinks] == ["scope_%/VisibleLink.md"]
+    assert _tool(client, headers, "list_backlinks", path="scope_%/PrivateCase")["isError"]
+    assert _tool(client, headers, "read_note", path="scope_%/../scope_x/HiddenLink")["isError"]
+    hits = _tool(client, headers, "search_notes", query="unique prefix phrase")["structuredContent"]["result"]
+    assert [row["path"] for row in hits] == ["scope_%/VisibleLink.md"]

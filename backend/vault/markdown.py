@@ -30,6 +30,7 @@ from mdit_py_plugins.dollarmath import dollarmath_plugin
 from mdit_py_plugins.footnote import footnote_plugin
 from mdit_py_plugins.front_matter import front_matter_plugin
 from mdit_py_plugins.tasklists import tasklists_plugin
+from vault.paths import VaultPathError, normalize_path
 
 # Вложенность ![[embed]]: заметка A встраивает B, B встраивает C. Глубже —
 # обычная ссылка. Вместе со стеком путей это защищает и от циклов (A → B → A).
@@ -545,6 +546,15 @@ def _render_math_block(self: Any, tokens: list[Token], idx: int, options: Any, e
     return f'<div class="math math-block">{_esc(tokens[idx].content)}</div>\n'
 
 
+def _table_alignment(state: StateCore) -> None:
+    for token in state.tokens:
+        if token.type in {"td_open", "th_open"}:
+            style = token.attrs.pop("style", "")
+            alignment = style.removeprefix("text-align:")
+            if alignment in {"left", "center", "right"}:
+                token.attrJoin("class", f"vault-align-{alignment}")
+
+
 def _build_markdown() -> MarkdownIt:
     md = (
         MarkdownIt("commonmark", {"html": True, "linkify": False, "typographer": False})
@@ -558,6 +568,7 @@ def _build_markdown() -> MarkdownIt:
     md.core.ruler.before("inline", "vault_front_matter", _front_matter_rule)
     md.core.ruler.before("inline", "vault_callouts", _callouts_rule)
     md.core.ruler.after("inline", "vault_post_inline", _post_inline_rule)
+    md.core.ruler.after("inline", "vault_table_alignment", _table_alignment)
     md.add_render_rule("wikilink", _render_wikilink)
     md.add_render_rule("vault_tag", _render_tag)
     md.add_render_rule("link_open", _render_link_open)
@@ -579,14 +590,25 @@ _ALLOWED_TAGS = {
 }  # fmt: skip
 _ALLOWED_ATTRIBUTES = {
     "*": {"class", "title"},
-    "a": {"href"},
-    "img": {"src", "alt", "width", "height"},
+    "a": {"href", "data-note", "data-target", "data-tag", "data-heading-target"},
+    "img": {"src", "alt", "width", "height", "data-vault-src"},
     "input": {"checked"},
-    "details": {"open"},
+    "details": {"open", "data-callout"},
+    "div": {"data-callout", "data-note"},
     "ol": {"start"},
-    "td": {"style", "colspan", "rowspan"},
-    "th": {"style", "colspan", "rowspan"},
+    "td": {"colspan", "rowspan"},
+    "th": {"colspan", "rowspan"},
+    **{f"h{level}": {"data-heading"} for level in range(1, 7)},
 }
+
+
+def _filter_attribute(tag: str, attribute: str, value: str) -> str | None:
+    if attribute in {"data-vault-src", "data-note"}:
+        try:
+            return normalize_path(value, note=attribute == "data-note")
+        except VaultPathError:
+            return None
+    return value
 
 
 def sanitize(raw_html: str) -> str:
@@ -594,12 +616,11 @@ def sanitize(raw_html: str) -> str:
         raw_html,
         tags=_ALLOWED_TAGS,
         attributes=_ALLOWED_ATTRIBUTES,
-        generic_attribute_prefixes={"data-"},
+        attribute_filter=_filter_attribute,
         # <input> нужен только для флажков списков задач. Любой <input> из сырого
         # HTML заметки принудительно становится неактивным флажком — иначе в
         # предпросмотре оказалось бы поле ввода или кнопка.
         set_tag_attribute_values={"input": {"type": "checkbox", "disabled": "disabled"}},
-        filter_style_properties={"text-align"},
         url_schemes={"http", "https", "mailto"},
         link_rel="noopener noreferrer",
     )

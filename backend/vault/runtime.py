@@ -83,17 +83,26 @@ async def _background(service: VaultService) -> None:
 
 @asynccontextmanager
 async def vault_lifespan(app) -> AsyncIterator[None]:
+    if not config.enabled():
+        yield
+        return
     service = get_service()
-    task: asyncio.Task[None] | None = None
+    tasks = []
     try:
         await service.start()
-        task = asyncio.create_task(_background(service), name="vault-background")
+        tasks = [
+            asyncio.create_task(_background(service), name="vault-background"),
+            asyncio.create_task(service.retry_index(), name="vault-index-recovery"),
+        ]
     except Exception:  # noqa: BLE001
         log.exception("vault: запуск не удался — сайт работает без заметок")
     try:
         yield
     finally:
-        if task is not None:
+        for task in tasks:
             task.cancel()
+        for task in tasks:
             with suppress(asyncio.CancelledError, Exception):
                 await task
+        if tasks:
+            await service.stop()

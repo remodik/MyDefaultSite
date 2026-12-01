@@ -21,7 +21,14 @@ from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from vault.markdown import IMAGE_EXTENSIONS, ParsedNote
 from vault.models import VaultAlias, VaultAttachment, VaultLink, VaultNote, VaultTag
-from vault.paths import NOTE_SUFFIX, folder_of, is_note, stem_of
+from vault.paths import (
+    NOTE_SUFFIX,
+    VaultPathError,
+    folder_of,
+    is_note,
+    normalize_path,
+    stem_of,
+)
 
 FTS_TABLE = "vault_fts"
 _MARK_OPEN, _MARK_CLOSE = "\x02", "\x03"
@@ -141,11 +148,16 @@ def scan_files(root: Path) -> dict[str, tuple[float, int]]:
             if entry.name.startswith(".") or entry.is_symlink():
                 continue
             rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
-            if entry.is_dir(follow_symlinks=False):
-                stack.append(rel)
-            elif entry.is_file(follow_symlinks=False) and (is_note(rel) or is_attachment(rel)):
-                stat = entry.stat(follow_symlinks=False)
-                found[rel] = (stat.st_mtime, stat.st_size)
+            try:
+                if normalize_path(rel, note=False) != rel:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(rel)
+                elif entry.is_file(follow_symlinks=False) and (is_note(rel) or is_attachment(rel)):
+                    stat = entry.stat(follow_symlinks=False)
+                    found[rel] = (stat.st_mtime, stat.st_size)
+            except (FileNotFoundError, VaultPathError):
+                continue
     return found
 
 

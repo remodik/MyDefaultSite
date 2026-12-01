@@ -13,7 +13,7 @@ from typing import Any, Literal
 from core.time import UTCDateTime, utc_now
 from database import Base, async_session_factory
 from pydantic import BaseModel, Field
-from sqlalchemy import ForeignKey, String, Text, func, select
+from sqlalchemy import ForeignKey, String, Text, func, select, update
 from sqlalchemy.orm import Mapped, mapped_column
 from vault import config, gitrepo
 from vault.paths import normalize_folder, normalize_path
@@ -116,6 +116,9 @@ async def revoke(token_id: str) -> None:
         if not row:
             raise VaultNotFound("токен не найден")
         row.revoked_at = row.revoked_at or now()
+        await session.execute(update(PendingWrite).where(
+            PendingWrite.token_id == token_id, PendingWrite.status == "pending",
+        ).values(status="revoked"))
         await session.commit()
 
 
@@ -180,8 +183,8 @@ async def decide(request_id: str, approved: bool, reviewer: str, expected_hash: 
         result = {}
         if approved:
             row = await session.get(ApiToken, req.token_id)
-            if row.revoked_at is not None:
-                raise VaultConflict("токен отозван")
+            if row is None or row.revoked_at is not None or row.scope != "read-write":
+                raise VaultConflict("токен больше не разрешает запись")
             data = WriteInput.model_validate_json(req.payload)
             if data.action != "create":
                 if not expected_hash or (data.expected_hash and data.expected_hash != expected_hash):

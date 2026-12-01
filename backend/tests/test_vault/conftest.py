@@ -34,4 +34,7 @@ async def service(tmp_path):
     async with async_session_factory() as session:
         await index.clear(session)
         await session.commit()
-    return svc
+    try:
+        yield svc
+    finally:
+        await svc.stop()

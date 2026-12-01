@@ -11,7 +11,11 @@ export class VaultApiError extends Error {
 }
 
 function encodePath(path) {
-    return String(path).split('/').map(encodeURIComponent).join('/');
+    const segments = String(path).split('/');
+    if (segments.some((part) => !part || part === '.' || part === '..')) {
+        throw new VaultApiError('Недопустимый путь', 400);
+    }
+    return segments.map(encodeURIComponent).join('/');
 }
 
 async function request(endpoint, options = {}) {
@@ -102,8 +106,8 @@ export const vaultApi = {
         request('/api/vault/render', { method: 'POST', body: JSON.stringify({ content, path: path || null }) })
             .then((r) => r.html),
 
-    async fileUrl(path) {
-        const response = await apiFetch(`/api/vault/files/${encodePath(path)}`);
+    async fileUrl(path, signal) {
+        const response = await apiFetch(`/api/vault/files/${encodePath(path)}`, { signal });
         if (!response.ok) throw new VaultApiError('Файл недоступен', response.status);
         return URL.createObjectURL(await response.blob());
     },

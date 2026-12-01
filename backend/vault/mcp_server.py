@@ -71,8 +71,7 @@ async def read_note(path: str) -> dict[str, Any]:
 async def list_backlinks(path: str) -> list[dict[str, Any]]:
     """List visible notes linking to this visible note."""
     owner = principal.get()
-    rows = await get_service().backlinks(agents.require_read(owner, path))
-    return [row for row in rows if owner.allows(row["path"])]
+    return await get_service().backlinks(agents.require_read(owner, path), prefixes=owner.folders())
 
 
 async def write(action: Literal["create", "append", "update", "move", "trash"], path: str, **kwargs) -> dict[str, Any]:
@@ -111,6 +110,9 @@ async def move_to_trash(path: str) -> dict[str, Any]:
 
 class BearerEndpoint:
     async def __call__(self, scope, receive, send):
+        if not get_service().ready:
+            await JSONResponse({"detail": "Vault is unavailable on this process"}, status_code=503)(scope, receive, send)
+            return
         headers = Headers(scope=scope)
         ip = client_ip(scope, headers)
         limit, window = config.mcp_rate_limit()
@@ -166,6 +168,12 @@ class BearerEndpoint:
                 return {"type": "http.request", "body": payload}
 
             receive = replay
+            token = await agents.authenticate(raw)
+            if token is None:
+                await JSONResponse(
+                    {"detail": "Invalid bearer token"}, status_code=401, headers={"WWW-Authenticate": "Bearer"},
+                )(scope, receive, send)
+                return
         context = principal.set(token)
         try:
             await scope["app"].state.vault_mcp(scope, receive, send)

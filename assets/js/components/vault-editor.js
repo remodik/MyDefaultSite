@@ -34,11 +34,21 @@ function loadCodeMirror() {
     return modulesPromise;
 }
 
-function withTimeout(promise, ms) {
-    return Promise.race([
-        promise,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms)),
-    ]);
+async function waitForEditor(signal) {
+    signal?.throwIfAborted();
+    let timer;
+    let onAbort;
+    const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('timeout')), LOAD_TIMEOUT_MS);
+        onAbort = () => reject(signal.reason);
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+        return await Promise.race([loadCodeMirror(), deadline]);
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+    }
 }
 
 function createTextareaEditor(parent, { doc, onChange }) {
@@ -47,14 +57,18 @@ function createTextareaEditor(parent, { doc, onChange }) {
     textarea.spellcheck = false;
     textarea.value = doc;
     textarea.setAttribute('aria-label', 'Исходный текст заметки');
-    textarea.addEventListener('input', () => onChange(textarea.value));
+    const input = () => onChange(textarea.value);
+    textarea.addEventListener('input', input);
     parent.replaceChildren(textarea);
     return {
         kind: 'textarea',
         getValue: () => textarea.value,
         setValue: (text) => { textarea.value = text; },
         focus: () => textarea.focus(),
-        destroy: () => textarea.remove(),
+        destroy: () => {
+            textarea.removeEventListener('input', input);
+            textarea.remove();
+        },
     };
 }
 
@@ -106,9 +120,11 @@ function createCodeMirrorEditor(parent, { doc, onChange }, cm) {
 export async function createEditor(parent, options) {
     parent.replaceChildren();
     try {
-        const cm = await withTimeout(loadCodeMirror(), LOAD_TIMEOUT_MS);
+        const cm = await waitForEditor(options.signal);
+        if (options.signal?.aborted) return null;
         return createCodeMirrorEditor(parent, options, cm);
     } catch (error) {
+        if (options.signal?.aborted) return null;
         console.warn('CodeMirror недоступен, используется textarea:', error);
         return createTextareaEditor(parent, options);
     }

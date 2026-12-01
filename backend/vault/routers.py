@@ -15,7 +15,12 @@ from vault.service import VaultError, dumps, get_service
 MAX_BODY_CHARS = 8 * 1024 * 1024
 SSE_PING_SECONDS = 15
 
-vault_router = APIRouter(prefix="/api/vault", tags=["vault"])
+async def require_vault() -> None:
+    if not get_service().ready:
+        raise HTTPException(status_code=503, detail="Vault is unavailable on this process")
+
+
+vault_router = APIRouter(prefix="/api/vault", tags=["vault"], dependencies=[Depends(require_vault)])
 
 
 class NoteCreate(BaseModel):

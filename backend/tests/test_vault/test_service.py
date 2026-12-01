@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
+from dulwich.repo import Repo
 from vault import config, gitrepo, index
 from vault.paths import VaultPathError
 from vault.service import VaultConflict, VaultNotFound, VaultTooLarge
@@ -268,6 +271,64 @@ async def test_start_is_idempotent(service):
 
     assert len(gitrepo.log(service.root)) == 1
     assert (await service.read_note("a"))["content"] == "one"
+
+
+async def test_second_process_cannot_service_same_vault(service):
+    code = "import sys; from pathlib import Path; from vault.gitrepo import lock_root; lock_root(Path(sys.argv[1]))"
+    command = [sys.executable, "-c", code, str(service.root)]
+    busy = subprocess.run(command, cwd=BACKEND_DIR, capture_output=True, text=True, timeout=15)
+    assert busy.returncode != 0
+    await service.stop()
+    released = subprocess.run(command, cwd=BACKEND_DIR, capture_output=True, text=True, timeout=15)
+    assert released.returncode == 0, released.stderr
+
+
+async def test_git_commit_keeps_unrelated_staged_changes(service):
+    await service.create_note("first", "initial note", "user:owner")
+    (service.root / "staged.md").write_text("staged externally")
+    with Repo(str(service.root)) as repo:
+        repo.get_worktree().stage(["staged.md"])
+    await service.create_note("second", "site note", "user:owner")
+    with Repo(str(service.root)) as repo:
+        paths = {entry.path for entry in repo.object_store.iter_tree_contents(repo[repo.head()].tree)}
+        assert paths == {b"first.md", b"second.md"}
+        assert b"staged.md" in repo.open_index()
+
+
+async def test_reconcile_checks_disk_again_before_removing_from_index(service, monkeypatch):
+    await service.create_note("new", "text indexed before the scan finished", "user:owner")
+    monkeypatch.setattr(index, "scan_files", lambda _root: {})
+    assert (await service.reconcile())["removed"] == 0
+    assert [row["path"] for row in await service.search("indexed")] == ["new.md"]
+
+
+async def test_index_recovers_after_a_save_commits_to_git(service, monkeypatch):
+    insert = index.upsert_note
+    attempts = 0
+
+    async def fail_once(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("transient test failure")
+        return await insert(*args, **kwargs)
+
+    monkeypatch.setattr(index, "upsert_note", fail_once)
+    monkeypatch.setattr(config, "poll_interval", lambda: 0.01)
+    result = await service.create_note("recovery", "searchable text", "user:owner")
+    assert result["commit"] == gitrepo.head_commit(service.root)
+    assert await service.search("searchable") == []
+    recovery = asyncio.create_task(service.retry_index())
+    try:
+        async with asyncio.timeout(3):
+            while not await service.search("searchable"):
+                await asyncio.sleep(0.01)
+        assert (await service.read_note("recovery"))["content"] == "searchable text"
+        assert len(gitrepo.log(service.root)) == 1
+    finally:
+        recovery.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery
 
 
 def test_reindex_script_rebuilds_from_files(tmp_path):

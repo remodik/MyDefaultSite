@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
+import stat
 import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from sqlalchemy import func, or_, select
 from vault import config, gitrepo, index
@@ -32,6 +34,7 @@ from vault.paths import (
 )
 
 RECONCILE_BATCH = 25
+logger = logging.getLogger(__name__)
 
 
 class VaultError(Exception):
@@ -53,6 +56,15 @@ class VaultConflict(VaultError):
 
 class VaultTooLarge(VaultError):
     status_code = 413
+
+
+async def _finish_mutation(operation):
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 class VaultResolver:
@@ -110,29 +122,52 @@ class VaultService:
         self.events = EventBus()
         self._lock = asyncio.Lock()
         self._names: index.NameIndex | None = None
-        self._started = False
+        self._root_lock: BinaryIO | None = None
+        self._index_pending: set[str] = set()
+        self._retry_index = asyncio.Event()
 
     @property
     def root(self) -> Path:
         return self._root
+
+    @property
+    def ready(self) -> bool:
+        return self._root_lock is not None
 
     # ── жизненный цикл ───────────────────────────────────────────────────────
 
     async def start(self) -> None:
         """Каталог и git-репозиторий. Быстро и идемпотентно —
         вызывается при каждом старте процесса."""
-        if self._started:
-            return
-        await asyncio.to_thread(gitrepo.ensure_repo, self._root)
-        self._started = True
+        async with self._lock:
+            if self.ready:
+                return
+            lock = gitrepo.lock_root(self._root)
+            try:
+                await asyncio.to_thread(gitrepo.ensure_repo, self._root)
+            except BaseException:
+                lock.close()
+                raise
+            self._retry_index = asyncio.Event()
+            if self._index_pending:
+                self._retry_index.set()
+            self._root_lock = lock
+
+    async def stop(self) -> None:
+        async with self._lock:
+            if self._root_lock is not None:
+                self._root_lock.close()
+                self._root_lock = None
 
     def _invalidate(self) -> None:
         self._names = None
 
     async def names(self) -> index.NameIndex:
         if self._names is None:
-            async with self._sessions() as session:
-                self._names = await index.load_names(session)
+            async with self._lock:
+                if self._names is None:
+                    async with self._sessions() as session:
+                        self._names = await index.load_names(session)
         return self._names
 
     # ── чтение ───────────────────────────────────────────────────────────────
@@ -141,25 +176,29 @@ class VaultService:
         path = normalize_path(raw)
         return path, safe_join(self._root, path)
 
-    async def _read_bytes(self, path: str, abs_path: Path) -> bytes:
+    async def _read_bytes(self, path: str) -> bytes:
         def read() -> bytes:
-            if not abs_path.is_file():
+            current = safe_join(self._root, path)
+            maximum = config.max_note_bytes()
+            if not current.is_file():
                 raise VaultNotFound(f"заметка не найдена: {path}")
-            if abs_path.stat().st_size > config.max_note_bytes():
+            with current.open("rb") as file:
+                data = file.read(maximum + 1)
+            if len(data) > maximum:
                 raise VaultTooLarge(f"заметка больше лимита: {path}")
-            return abs_path.read_bytes()
+            return data
 
         return await asyncio.to_thread(read)
 
     async def read_source(self, raw_path: str) -> dict[str, str]:
-        path, absolute = self._note_path(raw_path)
-        data = await self._read_bytes(path, absolute)
+        path = normalize_path(raw_path)
+        data = await self._read_bytes(path)
         return {"path": path, "content": data.decode("utf-8", errors="replace"),
                 "hash": index.content_hash(data)}
 
     async def note_hash(self, raw_path: str) -> str:
-        path, absolute = self._note_path(raw_path)
-        return index.content_hash(await self._read_bytes(path, absolute))
+        path = normalize_path(raw_path)
+        return index.content_hash(await self._read_bytes(path))
 
     async def _verify_hash(self, path: str, expected_hash: str | None) -> None:
         if expected_hash is not None and await self.note_hash(path) != expected_hash:
@@ -167,7 +206,7 @@ class VaultService:
 
     async def read_note(self, raw_path: str, *, render: bool = True) -> dict[str, Any]:
         path, abs_path = self._note_path(raw_path)
-        data = await self._read_bytes(path, abs_path)
+        data = await self._read_bytes(path)
         content = data.decode("utf-8", errors="replace")
         names = await self.names()
         resolver = VaultResolver(names, self._root)
@@ -322,21 +361,21 @@ class VaultService:
 
     # ── ссылки и граф ────────────────────────────────────────────────────────
 
-    async def backlinks(self, raw_path: str) -> list[dict[str, Any]]:
+    async def backlinks(self, raw_path: str, *, prefixes: list[str] | None = None) -> list[dict[str, Any]]:
         path = normalize_path(raw_path)
         names = await self.names()
-        if path.lower() not in names.paths:
+        if path not in names.titles:
             raise VaultNotFound(f"заметка не найдена: {path}")
         keys = {stem_of(path).lower()}
         keys.update(key for key, paths in names.aliases.items() if path in paths)
         async with self._sessions() as session:
-            rows = (
-                await session.execute(
-                    select(VaultLink.source_path, VaultLink.target, VaultLink.heading, VaultLink.is_embed)
-                    .where(VaultLink.target_key.in_(keys))
-                    .order_by(VaultLink.source_path)
-                )
-            ).all()
+            stmt = (
+                select(VaultLink.source_path, VaultLink.target, VaultLink.heading, VaultLink.is_embed)
+                .where(VaultLink.target_key.in_(keys)).order_by(VaultLink.source_path)
+            )
+            if prefixes is not None and "" not in prefixes:
+                stmt = stmt.where(index.folder_scope(VaultLink.source_path, prefixes))
+            rows = (await session.execute(stmt)).all()
         out: list[dict[str, Any]] = []
         seen: set[tuple[str, str | None]] = set()
         for source, target, heading, is_embed in rows:
@@ -465,10 +504,11 @@ class VaultService:
         if not is_note(path):
             await index.upsert_attachment(session, path, mtime=stat.st_mtime, size=stat.st_size)
             return None
-        if stat.st_size > config.max_note_bytes():
+        try:
+            data = await self._read_bytes(path)
+        except VaultTooLarge:
             await index.delete_note(session, path)
             return None
-        data = await asyncio.to_thread(abs_path.read_bytes)
         parsed = await asyncio.to_thread(parse, data.decode("utf-8", errors="replace"), source=path)
         digest = index.content_hash(data)
         await index.upsert_note(session, path, parsed, digest=digest, mtime=stat.st_mtime, size=stat.st_size)
@@ -483,33 +523,80 @@ class VaultService:
             raise VaultTooLarge(f"заметка больше лимита {config.max_note_bytes()} байт")
         return data
 
-    async def _save(self, path: str, abs_path: Path, data: bytes, actor: str, action: str) -> dict[str, Any]:
-        await asyncio.to_thread(_write_atomic, abs_path, data)
-        commit = await asyncio.to_thread(gitrepo.commit_paths, self._root, [path], f"{action}: {path}", actor)
-        async with self._sessions() as session:
-            digest = await self._index_path(session, path)
-            await session.commit()
+    async def _refresh_index(self, paths: list[str]) -> None:
+        try:
+            async with self._sessions() as session:
+                for path in paths:
+                    if self._exists_for_index(path):
+                        await self._index_path(session, path)
+                    else:
+                        await self._delete_index_path(session, path)
+                await session.commit()
+        except Exception:
+            logger.exception("Vault index update failed; will retry")
+            self._index_pending.update(paths)
+            self._retry_index.set()
+            return
+        self._index_pending.difference_update(paths)
+        if not self._index_pending:
+            self._retry_index.clear()
         self._invalidate()
+
+    async def retry_index(self) -> None:
+        while True:
+            await self._retry_index.wait()
+            await asyncio.sleep(config.poll_interval())
+            async with self._lock:
+                paths = sorted(self._index_pending)[:RECONCILE_BATCH]
+                await self._refresh_index(paths)
+                if self._index_pending.isdisjoint(paths) and paths:
+                    self._publish("index_updated", indexed=len(paths))
+
+    def _exists_for_index(self, path: str) -> bool:
+        try:
+            return stat.S_ISREG(safe_join(self._root, path).stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError, VaultPathError):
+            return False
+
+    async def _delete_index_path(self, session, path: str) -> None:
+        if is_note(path):
+            await index.delete_note(session, path)
+        else:
+            await index.delete_attachment(session, path)
+
+    async def _save(self, path: str, abs_path: Path, data: bytes, actor: str, action: str,
+                    previous: bytes | None = None) -> dict[str, Any]:
+        await asyncio.to_thread(_write_atomic, abs_path, data)
+        try:
+            commit = await asyncio.to_thread(gitrepo.commit_paths, self._root, [path], f"{action}: {path}", actor)
+        except Exception:
+            if previous is None:
+                await asyncio.to_thread(abs_path.unlink)
+            else:
+                await asyncio.to_thread(_write_atomic, abs_path, previous)
+            raise
+        await self._refresh_index([path])
+        digest = index.content_hash(data)
         self._publish("note_changed", path=path, action=action, actor=actor, commit=commit, hash=digest)
         return {"path": path, "hash": digest, "commit": commit, "action": action}
 
     async def create_note(self, raw_path: str, content: str, actor: str) -> dict[str, Any]:
-        path, abs_path = self._note_path(raw_path)
         data = self._check_size(content)
         async with self._lock:
+            path, abs_path = self._note_path(raw_path)
             if abs_path.exists():
                 raise VaultConflict(f"заметка уже существует: {path}")
-            return await self._save(path, abs_path, data, actor, "create")
+            return await _finish_mutation(self._save(path, abs_path, data, actor, "create"))
 
     async def update_note(
         self, raw_path: str, content: str, actor: str, *, expected_hash: str | None = None
     ) -> dict[str, Any]:
         """Перезаписывает заметку. ``expected_hash`` — хэш версии, которую видел
         автор правки: если файл с тех пор изменился, правка отклоняется."""
-        path, abs_path = self._note_path(raw_path)
         data = self._check_size(content)
         async with self._lock:
-            current = await self._read_bytes(path, abs_path)
+            path, abs_path = self._note_path(raw_path)
+            current = await self._read_bytes(path)
             current_hash = index.content_hash(current)
             if expected_hash is not None and expected_hash != current_hash:
                 raise VaultConflict(
@@ -518,67 +605,66 @@ class VaultService:
                 )
             if current == data:
                 return {"path": path, "hash": current_hash, "commit": None, "action": "unchanged"}
-            return await self._save(path, abs_path, data, actor, "update")
+            return await _finish_mutation(self._save(path, abs_path, data, actor, "update", previous=current))
 
     async def append_to_note(self, raw_path: str, addition: str, actor: str, *, expected_hash: str | None = None) -> dict[str, Any]:
-        path, abs_path = self._note_path(raw_path)
         async with self._lock:
-            original = await self._read_bytes(path, abs_path)
+            path, abs_path = self._note_path(raw_path)
+            original = await self._read_bytes(path)
             if expected_hash is not None and index.content_hash(original) != expected_hash:
                 raise VaultConflict("заметка изменилась с момента чтения")
             current = original.decode("utf-8", errors="replace")
             if current and not current.endswith("\n"):
                 current += "\n"
             data = self._check_size(current + addition + ("" if addition.endswith("\n") else "\n"))
-            return await self._save(path, abs_path, data, actor, "append")
+            return await _finish_mutation(self._save(path, abs_path, data, actor, "append", previous=original))
 
     async def _relocate(self, path: str, new_path: str, actor: str, action: str) -> dict[str, Any]:
         abs_path = safe_join(self._root, path)
         new_abs = safe_join(self._root, new_path)
 
-        def move() -> None:
-            new_abs.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(abs_path, new_abs)
-            _prune_empty_dirs(self._root, abs_path.parent)
+        def move(source, target) -> None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, target)
+            _prune_empty_dirs(self._root, source.parent)
 
-        await asyncio.to_thread(move)
-        commit = await asyncio.to_thread(
-            gitrepo.commit_paths, self._root, [path, new_path], f"{action}: {path} -> {new_path}", actor
-        )
-        async with self._sessions() as session:
-            await index.delete_note(session, path)
-            if not new_path.startswith(TRASH_DIR + "/"):
-                await self._index_path(session, new_path)
-            await session.commit()
-        self._invalidate()
+        await asyncio.to_thread(move, abs_path, new_abs)
+        try:
+            commit = await asyncio.to_thread(
+                gitrepo.commit_paths, self._root, [path, new_path], f"{action}: {path} -> {new_path}", actor
+            )
+        except Exception:
+            await asyncio.to_thread(move, new_abs, abs_path)
+            raise
+        await self._refresh_index([path] if new_path.startswith(TRASH_DIR + "/") else [path, new_path])
         return {"path": path, "new_path": new_path, "commit": commit, "action": action}
 
     async def move_note(self, raw_path: str, raw_new_path: str, actor: str, *, expected_hash: str | None = None) -> dict[str, Any]:
-        path, abs_path = self._note_path(raw_path)
-        new_path, new_abs = self._note_path(raw_new_path)
-        if path == new_path:
-            raise VaultError("новый путь совпадает со старым")
         async with self._lock:
+            path, abs_path = self._note_path(raw_path)
+            new_path, new_abs = self._note_path(raw_new_path)
+            if path == new_path:
+                raise VaultError("новый путь совпадает со старым")
             if not abs_path.is_file():
                 raise VaultNotFound(f"заметка не найдена: {path}")
             if new_abs.exists():
                 raise VaultConflict(f"по новому пути уже есть файл: {new_path}")
             await self._verify_hash(path, expected_hash)
-            result = await self._relocate(path, new_path, actor, "move")
+            result = await _finish_mutation(self._relocate(path, new_path, actor, "move"))
         self._publish("note_moved", path=path, to=new_path, actor=actor, commit=result["commit"])
         return result
 
     async def trash_note(self, raw_path: str, actor: str, *, expected_hash: str | None = None) -> dict[str, Any]:
         """Переносит заметку в .trash/. Файлы не удаляются никогда."""
-        path, abs_path = self._note_path(raw_path)
         async with self._lock:
+            path, abs_path = self._note_path(raw_path)
             if not abs_path.is_file():
                 raise VaultNotFound(f"заметка не найдена: {path}")
             trash_path = f"{TRASH_DIR}/{path}"
             if safe_join(self._root, trash_path).exists():
                 trash_path = f"{TRASH_DIR}/{path[:-3]}-{time.time_ns()}.md"
             await self._verify_hash(path, expected_hash)
-            result = await self._relocate(path, trash_path, actor, "trash")
+            result = await _finish_mutation(self._relocate(path, trash_path, actor, "trash"))
         self._publish("note_deleted", path=path, to=result["new_path"], actor=actor, commit=result["commit"])
         return result
 
@@ -593,9 +679,8 @@ class VaultService:
             return None
         if not (is_note(path) or index.is_attachment(path)):
             return None
-        abs_path = safe_join(self._root, path)
         async with self._lock:
-            exists = abs_path.is_file() and not abs_path.is_symlink()
+            exists = self._exists_for_index(path)
             async with self._sessions() as session:
                 if not is_note(path):
                     if exists:
@@ -617,10 +702,12 @@ class VaultService:
                     self._invalidate()
                     self._publish("note_deleted", path=path, actor="external", commit=None)
                     return "deleted"
-                if abs_path.stat().st_size <= config.max_note_bytes():
-                    data = await asyncio.to_thread(abs_path.read_bytes)
+                try:
+                    data = await self._read_bytes(path)
                     if known == index.content_hash(data):
                         return None
+                except VaultTooLarge:
+                    pass
                 digest = await self._index_path(session, path)
                 await session.commit()
             self._invalidate()
@@ -668,26 +755,35 @@ class VaultService:
                 async with self._sessions() as session:
                     for path in changed[start : start + RECONCILE_BATCH]:
                         try:
-                            await self._index_path(session, path)
-                            stats["indexed"] += 1
-                        except (OSError, VaultPathError):
+                            if self._exists_for_index(path):
+                                await self._index_path(session, path)
+                                stats["indexed"] += 1
+                            else:
+                                await self._delete_index_path(session, path)
+                                stats["removed"] += 1
+                        except (OSError, VaultPathError, VaultNotFound):
                             stats["errors"] += 1
                     await session.commit()
+                self._invalidate()
             await asyncio.sleep(0)
 
         if removed:
             async with self._lock:
                 async with self._sessions() as session:
                     for path in removed:
-                        if is_note(path):
-                            await index.delete_note(session, path)
-                        else:
-                            await index.delete_attachment(session, path)
-                        stats["removed"] += 1
+                        try:
+                            if self._exists_for_index(path):
+                                await self._index_path(session, path)
+                                stats["indexed"] += 1
+                            else:
+                                await self._delete_index_path(session, path)
+                                stats["removed"] += 1
+                        except (OSError, VaultPathError, VaultNotFound):
+                            stats["errors"] += 1
                     await session.commit()
+                self._invalidate()
 
         if stats["indexed"] or stats["removed"] or full:
-            self._invalidate()
             self._publish("index_updated", **stats)
         return stats
 

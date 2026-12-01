@@ -580,6 +580,10 @@ select.vault-input {
     background: var(--v1-bg-2);
 }
 
+.vault-preview .vault-align-left { text-align: left; }
+.vault-preview .vault-align-center { text-align: center; }
+.vault-preview .vault-align-right { text-align: right; }
+
 .vault-preview hr {
     border: none;
     border-top: 1px solid var(--v1-border);
