@@ -1,4 +1,3 @@
-import ipaddress
 import logging
 import uuid
 from datetime import timedelta
@@ -10,9 +9,10 @@ from billing.schemas import DonateRequest, PurchaseResponse, PurchaseWithPayment
 from billing.service import _purchase_to_response
 from core.config import FRONTEND_URL, YOOKASSA_WEBHOOK_NETWORKS
 from core.database import ensure_db_connection
-from core.limiter import client_ip, limiter
+from core.limiter import limiter
 from core.security import get_current_user_model
 from core.time import utc_now
+from core.transport import verified_client_ip
 from database import Course, CoursePart, Donation, Purchase, User, get_session
 from fastapi import APIRouter, Depends, HTTPException, Request
 from payments import YOOKASSA_CURRENCY
@@ -265,13 +265,8 @@ async def _complete_automute_purchase(session: AsyncSession, purchase: AutoMuteP
 
 
 def _is_yookassa_webhook_sender(request: Request) -> bool:
-    try:
-        address = ipaddress.ip_address(client_ip(request))
-    except ValueError:
-        return False
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    return any(address in network for network in YOOKASSA_WEBHOOK_NETWORKS)
+    address = verified_client_ip(request.scope, request.headers)
+    return address is not None and any(address in network for network in YOOKASSA_WEBHOOK_NETWORKS)
 
 
 def _payment_record_id(value: Any) -> str | None:

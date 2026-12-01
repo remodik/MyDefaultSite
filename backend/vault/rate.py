@@ -1,7 +1,5 @@
 """Bounded in-process throttling for MCP."""
 
-import ipaddress
-import os
 import time
 from collections import OrderedDict, deque
 
@@ -23,15 +21,3 @@ class RateLimit:
             return False
         bucket.append(now)
         return True
-
-
-def client_ip(scope, headers) -> str:
-    peer = (scope.get("client") or ("unknown", 0))[0]
-    # Uvicorn can replace the peer with the forwarded client IP before this
-    # runs. Use explicit opt-in only on a Cloudflare-controlled origin.
-    if os.getenv("VAULT_TRUST_PROXY_HEADER", "never").lower() == "always":
-        try:
-            return str(ipaddress.ip_address(headers.get("cf-connecting-ip", "")))
-        except ValueError:
-            pass
-    return peer

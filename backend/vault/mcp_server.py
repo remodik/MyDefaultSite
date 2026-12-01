@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Annotated, Any, Literal
 
+from core.transport import client_rate_key
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
@@ -14,7 +15,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from vault import agents, config
-from vault.rate import RateLimit, client_ip
+from vault.rate import RateLimit
 from vault.service import get_service
 
 principal: ContextVar[agents.ApiToken] = ContextVar("vault_principal")
@@ -114,7 +115,7 @@ class BearerEndpoint:
             await JSONResponse({"detail": "Vault is unavailable on this process"}, status_code=503)(scope, receive, send)
             return
         headers = Headers(scope=scope)
-        ip = client_ip(scope, headers)
+        ip = client_rate_key(scope, headers)
         limit, window = config.mcp_rate_limit()
         status = None
         allowed_origins = os.getenv("VAULT_MCP_ORIGINS", "https://remod3.ru,https://www.remod3.ru,https://licensing.remod3.ru")

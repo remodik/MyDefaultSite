@@ -93,7 +93,7 @@ cp backend/.env.example backend/.env
 uv sync --locked --python 3.12
 uv run --locked alembic upgrade head
 uv run --locked python backend/scripts/create_admin.py my-admin
-uv run --locked uvicorn --app-dir backend server:app --host 127.0.0.1 --port 8001 --forwarded-allow-ips ""
+uv run --locked uvicorn --app-dir backend server:app --host 127.0.0.1 --port 8001 --no-proxy-headers
 ```
 
 Схемой управляет Alembic. Выполняйте миграцию один раз за выпуск, перед запуском реплик. Docker запускает только приложение. Для существующих установок сначала пройдите проверку на копии и запланируйте окно обслуживания.
@@ -149,11 +149,11 @@ npm start --prefix frontend
 
 В настройках vault выпустите токен `read-write` для `agent/` и `inbox/` и скопируйте его при создании. Префиксы чувствительны к регистру и ограничивают чтение, поиск и запись. Префикс `/` даёт доступ ко всему vault. Для перемещения, корзины и записи за пределами разрешённых папок агент с правом записи получает ID запроса на одобрение. Администратор проверяет операцию и актуальную версию заметки. Токен можно отозвать в любой момент. Содержимое заметок передаётся как недоверенный текст и не управляет правами.
 
-Укажите Streamable HTTP URL `https://remod3.ru/mcp` (или напрямую `https://licensing.remod3.ru/mcp`) и заголовок `Authorization: Bearer <токен>` в клиенте, который поддерживает пользовательский bearer-токен. Например, конфигурация Codex читает значение из окружения:
+Укажите Streamable HTTP URL `https://licensing.remod3.ru/mcp` и заголовок `Authorization: Bearer <токен>` в клиенте, который поддерживает пользовательский bearer-токен. Например, конфигурация Codex читает значение из окружения:
 
 ```toml
 [mcp_servers.vault]
-url = "https://remod3.ru/mcp"
+url = "https://licensing.remod3.ru/mcp"
 bearer_token_env_var = "VAULT_AGENT_TOKEN"
 ```
 
@@ -162,11 +162,11 @@ bearer_token_env_var = "VAULT_AGENT_TOKEN"
 ### Pterodactyl, Cloudflare Tunnel и Vercel
 
 1. Укажите в лаунчере `SITE_DIR` с путём к этому репозиторию, `SITE_PORT=8001` и `SITE_BIND_HOST=127.0.0.1`. Установите зависимости через `uv sync --locked` в корне и выполните `uv run --locked alembic upgrade head` перед запуском. Команда запуска приведена выше. Настройте `backend/.env` по примеру. Задайте постоянный случайный `SECRET_KEY`, а для SQLite удалите строку с примером PostgreSQL `DATABASE_URL`, чтобы сохранить текущий `backend/projects.db`. При использовании прежнего опубликованного пароля смените его до выдачи токенов.
-2. Public Hostname для backend в Cloudflare Tunnel должен указывать на **`http://127.0.0.1:8001`**. Подставьте свой `SITE_PORT`. При использовании `localhost` cloudflared может обратиться к IPv6 `::1` и получить 502. Включайте `VAULT_TRUST_PROXY_HEADER=always` только при доступе к backend исключительно через доверенный Tunnel. Это позволяет учитывать `CF-Connecting-IP` в лимитах входа и MCP.
+2. Public Hostname для backend в Cloudflare Tunnel должен указывать на **`http://127.0.0.1:8001`**. Подставьте свой `SITE_PORT`. Публичный Host должен быть `licensing.remod3.ru` или входить в `ALLOWED_HOSTS`. Настройте ЮKassa на прямой API URL `https://licensing.remod3.ru/api/payments/webhook`, чтобы проверка видела IP отправителя через Tunnel.
 3. Оставьте статический frontend на Vercel. `vercel.json` направляет `/vault` в SPA, а `/mcp` в действующий backend `licensing.remod3.ru`. Браузер обращается к backend напрямую, включая SSE. Для другого backend измените `window.APP_CONFIG.API_URL` в `assets/js/config.js` и адреса rewrites в `vercel.json`. Укажите публичный origin фронтенда в `CORS_ORIGINS` и, для MCP-клиентов, которые отправляют `Origin`, добавьте разрешённые значения в `VAULT_MCP_ORIGINS`. На Cloudflare выключите кеширование `/api/vault/*` и `/mcp`.
 4. Держите `VAULT_DIR` и БД на постоянном томе. Для резервного Docker-запуска примонтируйте каталог в `/app/backend/data`, задайте `VAULT_DIR=/app/backend/data/vault` и `DATABASE_URL=sqlite+aiosqlite:////app/backend/data/projects.db`. Если cloudflared работает на хосте, опубликуйте порт контейнера через `-p 127.0.0.1:8001:8000`. Для существующей установки перенесите файл SQLite на примонтированный том до запуска контейнера.
 
-Укажите в `TRUSTED_PROXIES` через запятую IP-адреса или подсети прокси, которые формируют `X-Forwarded-For`. При запуске через Docker или `backend/server.py` этот список применяется и в Uvicorn. При запуске Uvicorn напрямую укажите тот же список через `--forwarded-allow-ips` или `FORWARDED_ALLOW_IPS`. Если cloudflared подключается с адреса `127.0.0.1`, добавьте этот адрес в список.
+Укажите в `TRUSTED_PROXIES` через запятую адреса или CIDR фактических прокси, которые дописывают адрес клиента в `X-Forwarded-For`. Для Tunnel на том же хосте это обычно `127.0.0.1`. При отдельном контейнере используйте его реальный адрес или выделенную подсеть. Запускайте Uvicorn с `--no-proxy-headers`: приложение само проверяет цепочку от адреса TCP-соединения. `VAULT_TRUST_PROXY_HEADER` заменён общей проверкой. Некорректная запись останавливает запуск. При неполной цепочке лимиты объединяются по прокси, а webhook отклоняется. Для защищённого веб-доступа используйте HTTPS и задайте дополнительные домены API в `ALLOWED_HOSTS`, а адреса фронтенда в `CORS_ORIGINS`.
 
 Скриншоты AutoMute сохраняются в `backend/data/automute_screenshots`. Сохраняйте этот каталог на постоянном томе. Файлы из прежнего `uploads/automute_screenshots` доступны владельцу лога и администратору через защищённый API.
 
@@ -177,6 +177,8 @@ bearer_token_env_var = "VAULT_AGENT_TOKEN"
 Офлайн-токен из `/api/confirm` имеет вид `v2.<hex HMAC-SHA256>`. Вход HMAC — строка `license-offline:v2:`, за которой следует канонический JSON в кодировке base64url без завершающего `=`. Поля JSON — `expiresAt` (целое число миллисекунд UTC), `hwid` (без пробельных символов по краям) и `licenseKey` (ключ из запроса в верхнем регистре, без пробельных символов по краям). Для проверки мод хранит эти три значения вместе с токеном. Согласуйте выкладку сервера с обновлением мода и запросите новый токен через `/api/confirm` для действующих лицензий.
 
 Для нескольких воркеров задайте один и тот же `REDIS_URL`, включая номер базы Redis. Через него разделяются лимиты SlowAPI и счётчики аномалий лицензирования. При пустом `REDIS_URL` каждый воркер ведёт свои счётчики, а при запуске в `ENV=production` сервер выводит предупреждение. Настройки `LOGIN_RATE_LIMIT` и `LOGIN_RATE_WINDOW` по-прежнему действуют вместе с минутным и часовым лимитами входа.
+
+При отказе настроенного Redis маршруты с общими лимитами, включая вход, восстановление пароля, выдачу лицензий, загрузки, отправку сообщений и формы, возвращают `503` с `Retry-After`. Приём webhook ЮKassa, просмотр общедоступных страниц, выход и health остаются независимыми от Redis. MCP применяет ограниченный счётчик одного процесса Vault.
 
 Сессия сайта хранится в защищённой cookie. Для браузерного входа используйте HTTPS и один сайт для frontend и API, например `remod3.ru` и `licensing.remod3.ru`. Добавляйте дополнительные разрешённые origins в `CORS_ORIGINS`. Для локальной проверки на `localhost:3000` запустите backend с `ENV=development`.
 

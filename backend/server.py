@@ -1,6 +1,7 @@
 """ASGI entry point for the site API."""
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from admin.routers import router as admin_router
@@ -15,8 +16,9 @@ from core.config import (
     ENVIRONMENT,
     get_license_admin_secret,
 )
-from core.limiter import REDIS_URL, configure_rate_limits, trusted_proxy_networks
+from core.limiter import REDIS_URL, configure_rate_limits
 from core.security import get_current_admin, protect_web_session
+from core.transport import PerimeterMiddleware, allowed_hosts, trusted_proxy_networks
 from courses.routers import router as courses_router
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -37,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    trusted_proxy_networks()
+    if os.getenv("VAULT_TRUST_PROXY_HEADER", "").strip().lower() == "always":
+        logger.warning("VAULT_TRUST_PROXY_HEADER has been replaced by TRUSTED_PROXIES and X-Forwarded-For.")
     app.state.license_admin_secret = get_license_admin_secret()
     if ENVIRONMENT in {"production", "prod"} and not REDIS_URL:
         logger.warning("REDIS_URL is unset in production. Rate limits and licensing counters are per worker.")
@@ -54,7 +59,6 @@ app.middleware("http")(protect_web_session)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"https://(www\.)?remod3\.ru",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
@@ -62,6 +66,7 @@ app.add_middleware(
         "MCP-Session-Id", "Range", "X-Admin-Secret", "X-CSRF-Token",
     ],
 )
+app.add_middleware(PerimeterMiddleware, hosts=allowed_hosts())
 
 app.include_router(license_router)
 app.include_router(licensing_client_router)
@@ -85,13 +90,11 @@ attach_mcp(app)
 
 
 if __name__ == "__main__":
-    import os
-
     import uvicorn
 
     uvicorn.run(
         app,
         host="0.0.0.0",
         port=int(os.getenv("PORT") or "8000"),
-        forwarded_allow_ips=[str(network) for network in trusted_proxy_networks()],
+        proxy_headers=False,
     )

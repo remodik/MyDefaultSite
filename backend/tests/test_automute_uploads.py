@@ -242,7 +242,7 @@ async def test_logs_total_counts_all_matching_rows(upload_api):
         (("203.0.113.8", 12345), "192.0.2.7", "203.0.113.8"),
         (("10.0.0.2", 12345), "192.0.2.7, 203.0.113.8, 10.0.0.1", "203.0.113.8"),
         (("10.0.0.2", 12345), "192.0.2.7, invalid, 10.0.0.1", "10.0.0.2"),
-        (("10.0.0.2", 0), "192.0.2.7", "10.0.0.2"),
+        (("10.0.0.2", 0), "192.0.2.7", "unknown"),
     ],
 )
 def test_automute_trusts_forwarded_headers_only_from_known_peers(monkeypatch, peer, forwarded, expected):

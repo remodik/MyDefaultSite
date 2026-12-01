@@ -77,7 +77,14 @@ async def test_production_startup_warns_when_counters_are_local(monkeypatch, cap
         assert "REDIS_URL is unset in production" in caplog.text
 
 
-async def test_rate_limit_storage_failure_stops_login(monkeypatch):
+@pytest.mark.parametrize(("path", "payload"), [
+    ("/api/auth/login", LOGIN),
+    ("/api/auth/google", {"credential": "test-credential"}),
+    ("/api/auth/password-reset", {"token": "unknown", "new_password": "updated-password"}),
+    ("/api/v1/licensing/portal/login", {"license_key": "test-license-key"}),
+    ("/api/contact", {"name": "Test", "email": "test@example.com", "subject": "Test", "message": "Test"}),
+])
+async def test_rate_limit_storage_failure_stops_protected_routes(monkeypatch, path, payload):
     err = ConnectionError("synthetic Redis failure")
     monkeypatch.setattr(server.app.state.limiter.limiter, "hit", Mock(side_effect=err))
     session = AsyncMock(spec=AsyncSession)
@@ -85,11 +92,35 @@ async def test_rate_limit_storage_failure_stops_login(monkeypatch):
 
     transport = ASGITransport(app=server.app, client=("203.0.113.9", 12345))
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        response = await client.post("/api/auth/login", json=LOGIN)
+        response = await client.post(path, json=payload)
+        health = await client.get("/api/health")
+        logout = await client.post("/api/auth/logout")
 
     assert response.status_code == 503
+    assert response.headers["Retry-After"] == "5"
     assert "synthetic Redis failure" not in response.text
+    assert health.status_code == 200
+    assert logout.status_code == 204
     session.execute.assert_not_awaited()
+
+
+def test_unreachable_configured_redis_returns_retryable_error(tmp_path):
+    worker = """
+import json
+from fastapi.testclient import TestClient
+from server import app
+
+client = TestClient(app)
+response = client.post("/api/auth/login", json={"username": "demo", "password": "test-password"})
+print(json.dumps([response.status_code, response.headers.get("Retry-After"), client.get("/api/health").status_code]))
+"""
+    env = {**os.environ, "REDIS_URL": f"redis+unix://{tmp_path / 'not-running.sock'}"}
+    completed = subprocess.run(
+        [sys.executable, "-c", worker], cwd=Path(server.__file__).parent,
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout.splitlines()[-1]) == [503, "5", 200]
 
 
 async def test_local_monitor_evicts_old_and_inactive_keys(monkeypatch):

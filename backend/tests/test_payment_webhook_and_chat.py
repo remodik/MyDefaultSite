@@ -41,6 +41,9 @@ def deliver_webhook(client, **kwargs):
         ("203.0.113.8", YOOKASSA_IP, 403),
         ("10.0.0.3", f"{YOOKASSA_IP}, 203.0.113.8, 10.0.0.2", 403),
         ("10.0.0.3", f"{YOOKASSA_IP}, 10.0.0.2", 200),
+        ("10.0.0.3", f"{YOOKASSA_IP}, malformed, 10.0.0.2", 403),
+        ("10.0.0.3", None, 403),
+        ("10.0.0.3", "10.0.0.2", 403),
         (YOOKASSA_IP, None, 200),
         ("::ffff:185.71.76.10", None, 200),
         ("2a02:5180::1234", None, 200),
@@ -48,8 +51,8 @@ def deliver_webhook(client, **kwargs):
 )
 def test_webhook_checks_sender_ip_with_trusted_proxy_chain(webhook, monkeypatch, peer, forwarded_for, expected):
     session, provider = webhook
-    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "10.0.0.2,10.0.0.3")
-    config = uvicorn.Config(server.app, interface="asgi3", log_config=None)
+    monkeypatch.setenv("TRUSTED_PROXIES", "10.0.0.2,10.0.0.3")
+    config = uvicorn.Config(server.app, interface="asgi3", log_config=None, proxy_headers=False)
     config.load()
     client = TestClient(config.loaded_app, client=(peer, 12345))
     headers = {"X-Forwarded-For": forwarded_for} if forwarded_for else {}
@@ -62,6 +65,14 @@ def test_webhook_checks_sender_ip_with_trusted_proxy_chain(webhook, monkeypatch,
         session.execute.assert_not_awaited()
     else:
         provider.assert_awaited_once_with("GET", f"/payments/{PAYMENT_ID}")
+
+
+def test_webhook_rejects_ip_from_earlier_proxy_middleware(webhook):
+    session, provider = webhook
+    response = deliver_webhook(TestClient(server.app, client=(YOOKASSA_IP, 0)))
+    assert response.status_code == 403
+    provider.assert_not_awaited()
+    session.execute.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

@@ -32,11 +32,12 @@ def get_license_admin_secret() -> bytes:
 
 
 _DEVELOPMENT_ORIGINS = ("http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173")
-ALLOWED_ORIGINS = [
+_SITE_ORIGINS = ("https://remod3.ru", "https://www.remod3.ru")
+ALLOWED_ORIGINS = list(dict.fromkeys([*_SITE_ORIGINS, *(
     origin
-    for origin in map(str.strip, os.getenv("CORS_ORIGINS", "https://remod3.ru,https://www.remod3.ru").split(","))
+    for origin in map(str.strip, os.getenv("CORS_ORIGINS", "").split(","))
     if origin and origin != "*" and origin not in _DEVELOPMENT_ORIGINS
-]
+)]))
 if ENVIRONMENT == "development" or os.getenv("DEBUG", "").strip().lower() == "true":
     ALLOWED_ORIGINS.extend(_DEVELOPMENT_ORIGINS)
 

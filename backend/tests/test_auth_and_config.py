@@ -92,6 +92,49 @@ print(json.dumps([
     ]
 
 
+@pytest.mark.parametrize("value", ["not-an-address", "10.0.0.1/24", "10.0.0.2,", "*", "::/0"])
+def test_backend_rejects_invalid_proxy_configuration_on_startup(run_backend, value):
+    result = run_backend(
+        "from server import app; from fastapi.testclient import TestClient; TestClient(app).__enter__()",
+        TRUSTED_PROXIES=value,
+    )
+    assert result.returncode != 0
+    assert "Invalid TRUSTED_PROXIES entry" in result.stderr
+
+
+def test_perimeter_verifies_host_before_using_forwarded_scheme_or_origin(run_backend):
+    code = """
+import json
+from fastapi.testclient import TestClient
+from server import app
+
+def request(peer, host, origin):
+    client = TestClient(app, base_url="http://" + host, client=(peer, 12345))
+    return client.post("/api/auth/logout", headers={
+        "Origin": origin, "X-Forwarded-Proto": "https", "X-Forwarded-Host": "untrusted.example",
+    }).status_code
+
+print(json.dumps([
+    request("10.0.0.2", "api.example.com", "https://api.example.com"),
+    request("203.0.113.8", "api.example.com", "https://api.example.com"),
+    request("10.0.0.2", "untrusted.example", "https://untrusted.example"),
+    request("10.0.0.2", "licensing.remod3.ru", "https://remod3.ru"),
+    TestClient(app).get("/api/health", headers={"Host": "[::1]:8000"}).status_code,
+]))
+"""
+    result = run_backend(code, TRUSTED_PROXIES="10.0.0.2", ALLOWED_HOSTS="api.example.com")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == [204, 403, 400, 204, 200]
+
+
+def test_public_avatar_mount_sets_nosniff_and_sandbox(api):
+    client, _ = api
+    response = client.get("/uploads/avatars/missing.jpg")
+    assert response.status_code == 404
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert "sandbox" in response.headers["Content-Security-Policy"]
+
+
 @pytest.fixture
 def api(monkeypatch):
     session = AsyncMock(spec=AsyncSession)

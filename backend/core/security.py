@@ -89,9 +89,7 @@ def _is_trusted_site_origin(connection: Request | WebSocket) -> bool:
         return False
     url = connection.url
     scheme = {"ws": "http", "wss": "https"}.get(url.scheme, url.scheme)
-    return origin == f"{scheme}://{url.netloc}" or origin in ALLOWED_ORIGINS or origin in {
-        "https://remod3.ru", "https://www.remod3.ru",
-    }
+    return origin == f"{scheme}://{url.netloc}" or origin in ALLOWED_ORIGINS
 
 
 _SESSION_ROUTES = {

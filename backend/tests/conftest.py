@@ -17,6 +17,7 @@ os.environ["LICENSE_ADMIN_SECRET"] = "synthetic-license-admin-secret"
 os.environ["LICENSE_SECRET"] = "synthetic-license-signing-key"
 os.environ["REDIS_URL"] = ""
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["ALLOWED_HOSTS"] = "testserver"
 
 
 def pytest_sessionstart(session):
