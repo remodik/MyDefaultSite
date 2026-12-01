@@ -16,6 +16,10 @@ class GoogleAuthPayload(BaseModel):
     credential: str
 
 
+class GoogleLinkPayload(GoogleAuthPayload):
+    password: str
+
+
 class WebSessionResponse(BaseModel):
     user: dict
 

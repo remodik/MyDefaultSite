@@ -219,7 +219,7 @@
 
   async function logout() {
     try {
-      await api("/logout", { method: "POST" });
+      await api("/logout", { method: "POST", signal: AbortSignal.timeout(10000) });
       showLogin();
     } catch (error) { toast(error.message, true); }
   }

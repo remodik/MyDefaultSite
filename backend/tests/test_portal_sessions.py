@@ -99,6 +99,19 @@ async def test_admin_can_revoke_portal_sessions_for_an_active_client(account):
     assert (await client.get(me, headers=bearer(await sign_in(client, key)))).status_code == 200
 
 
+async def test_portal_logout_leaves_other_client_sessions_active(account):
+    client, _, key, _ = account
+    first = await sign_in(client, key)
+    second = await sign_in(client, key)
+    assert first != second
+    cookie = {"Cookie": f"{PORTAL_SESSION_COOKIE}={first}", "Origin": "https://testserver"}
+    response = await client.post(f"{PORTAL}/logout", headers=cookie)
+    assert response.status_code == 204
+    assert "Max-Age=0" in response.headers["set-cookie"]
+    assert (await client.get(f"{PORTAL}/me", headers=bearer(first))).status_code == 401
+    assert (await client.get(f"{PORTAL}/me", headers=bearer(second))).status_code == 200
+
+
 async def test_legacy_token_without_version_requires_sign_in(account):
     client, customer_id, _, _ = account
     token = jwt.encode(

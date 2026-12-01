@@ -1,6 +1,7 @@
+import secrets
 from typing import Any
 
-from auth.routers import generate_random_password
+from auth.routers import generate_random_password, invalidate_reset_links
 from billing.schemas import (
     AdminDonationResponse,
     AdminPurchaseResponse,
@@ -76,6 +77,9 @@ async def admin_reset_password(
 
     new_password = generate_random_password()
     user_obj.password_hash = get_password_hash(new_password)
+    user_obj.auth_version = secrets.token_hex(16)
+    await session.flush()
+    await invalidate_reset_links(session, user_id)
 
     await session.execute(
         update(AdminResetRequest)

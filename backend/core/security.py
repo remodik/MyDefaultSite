@@ -1,18 +1,21 @@
 import os
+import secrets
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from typing import Any
 
 import bcrypt
 import jwt
 from core.config import ALLOWED_ORIGINS
-from core.database import ensure_db_connection
 from core.serialization import utc_iso_string as _to_iso
-from database import User, get_session
+from core.time import utc_now
+from database import RevokedSession, User, get_session
 from fastapi import Depends, HTTPException, Request, WebSocket, status
 from fastapi.responses import JSONResponse
 from fastapi.security.utils import get_authorization_scheme_param
 from jwt import InvalidTokenError as JWTError
-from sqlalchemy import select
+from sqlalchemy import delete, exists, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -26,21 +29,58 @@ COOKIE_OPTIONS = {"httponly": True, "secure": True, "samesite": "lax", "path": "
 
 
 def request_token(request: Request) -> str | None:
-    token = request.cookies.get(SESSION_COOKIE)
+    return cookie_or_bearer(request, SESSION_COOKIE)
+
+
+def cookie_or_bearer(request: Request, cookie: str) -> str | None:
+    token = request.cookies.get(cookie)
     if token:
         return token
     scheme, token = get_authorization_scheme_param(request.headers.get("Authorization"))
     return token if scheme.lower() == "bearer" and token else None
 
 
-def session_subject(token: str | None) -> str:
+def web_session_claims(token: str | None) -> dict[str, Any]:
     if not token:
         raise JWTError("Missing session")
     claims = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp"]})
     subject = claims.get("sub")
     if claims.get("typ") is not None or not isinstance(subject, str) or not 1 <= len(subject) <= 36:
         raise JWTError("Invalid web session")
-    return subject
+    return claims
+
+
+def token_digest(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
+
+
+def _session_digest(token: str) -> str:
+    # Call only after verification. The signing input has a stable representation.
+    return token_digest(token.rsplit(".", 1)[0])
+
+
+def is_revoked(token: str):
+    return exists().where(RevokedSession.digest == _session_digest(token))
+
+
+def session_user_query(token: str, claims: dict[str, Any]):
+    return select(User).where(
+        User.id == claims["sub"], User.auth_version == claims.get("auth_version"), ~is_revoked(token),
+    )
+
+
+async def revoke_session(session: AsyncSession, token: str, expires_at: int) -> None:
+    await session.execute(delete(RevokedSession).where(RevokedSession.expires_at <= utc_now()))
+    try:
+        async with session.begin_nested():
+            session.add(RevokedSession(
+                digest=_session_digest(token), expires_at=datetime.fromtimestamp(expires_at, UTC),
+            ))
+    except IntegrityError:
+        # A concurrent or retried logout can have already stored this digest.
+        if not await session.scalar(select(is_revoked(token))):
+            raise
+    await session.commit()
 
 
 def _is_trusted_site_origin(connection: Request | WebSocket) -> bool:
@@ -55,7 +95,7 @@ def _is_trusted_site_origin(connection: Request | WebSocket) -> bool:
 
 
 _SESSION_ROUTES = {
-    "/api/auth/login", "/api/auth/register", "/api/auth/google", "/api/auth/logout",
+    "/api/auth/login", "/api/auth/register", "/api/auth/google", "/api/auth/google/link", "/api/auth/logout",
     "/api/v1/licensing/portal/login", "/api/v1/licensing/portal/logout",
 }
 
@@ -90,7 +130,7 @@ def get_password_hash(password: str) -> str:
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
     to_encode = data.copy()
     expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=15))
-    to_encode.update({"exp": expire})
+    to_encode.update({"exp": expire, "jti": secrets.token_hex(16)})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
@@ -114,13 +154,16 @@ async def get_current_user_model(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    token = request_token(request)
     try:
-        user_id = session_subject(request_token(request))
+        claims = web_session_claims(token)
     except JWTError as exc:
         raise credentials_exception from exc
 
-    await ensure_db_connection(session)
-    result = await session.execute(select(User).where(User.id == user_id))
+    try:
+        result = await session.execute(session_user_query(token, claims))
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="Database connection failed. Ensure DATABASE_URL is correct.") from exc
     user = result.scalar_one_or_none()
     if user is None:
         raise credentials_exception

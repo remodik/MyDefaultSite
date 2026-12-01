@@ -48,7 +48,9 @@ async def test_public_endpoints_limit_attempts_even_with_untrusted_forwarded_ip(
     monkeypatch.setattr(content_routes, "DISCORD_WEBHOOK_URL", "")
     session = AsyncMock(spec=AsyncSession)
     user = object() if path == "/api/auth/register" else None
-    session.execute.return_value = Mock(scalar_one_or_none=Mock(return_value=user))
+    session.execute.return_value = Mock(
+        scalar_one_or_none=Mock(return_value=user), scalars=Mock(return_value=Mock(all=Mock(return_value=[]))),
+    )
     monkeypatch.setitem(server.app.dependency_overrides, get_session, lambda: session)
 
     transport = ASGITransport(app=server.app, client=("203.0.113.8", 12345))

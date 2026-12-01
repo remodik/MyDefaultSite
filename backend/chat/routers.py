@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from contextlib import suppress
@@ -22,7 +23,8 @@ from core.security import (
     SESSION_COOKIE,
     _is_trusted_site_origin,
     get_current_user_model,
-    session_subject,
+    session_user_query,
+    web_session_claims,
 )
 from core.serialization import utc_iso_string as _to_iso
 from core.time import as_utc, utc_now
@@ -52,6 +54,7 @@ router = APIRouter()
 
 
 logger = logging.getLogger(__name__)
+SESSION_RECHECK_SECONDS = 15
 
 
 MAX_DM_MESSAGE_LENGTH = 1000
@@ -414,18 +417,17 @@ async def websocket_chat(websocket: WebSocket) -> None:
         await websocket.close(code=1008, reason="Untrusted origin")
         return
 
+    token = websocket.cookies.get(SESSION_COOKIE)
     try:
-        user_id = session_subject(websocket.cookies.get(SESSION_COOKIE))
+        claims = web_session_claims(token)
     except JWTError:
         await websocket.close(code=1008, reason="Invalid token")
         return
 
+    user_id = claims["sub"]
     try:
         async with async_session_factory() as session:
-            user_result = await session.execute(
-                select(User).where(User.id == user_id)
-            )
-            user = user_result.scalar_one_or_none()
+            user = (await session.execute(session_user_query(token, claims))).scalar_one_or_none()
 
             if not user:
                 await websocket.close(code=1008, reason="Invalid token")
@@ -466,7 +468,22 @@ async def websocket_chat(websocket: WebSocket) -> None:
             })
 
         while True:
-            data = await websocket.receive_json()
+            try:
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=SESSION_RECHECK_SECONDS)
+            except TimeoutError:
+                data = None
+
+            async with async_session_factory() as session:
+                try:
+                    claims = web_session_claims(token)
+                except JWTError:
+                    await websocket.close(code=1008, reason="Invalid token")
+                    return
+                if await session.scalar(session_user_query(token, claims)) is None:
+                    await websocket.close(code=1008, reason="Invalid token")
+                    return
+            if data is None:
+                continue
 
             if not manager.check_and_record_rate_limit(websocket):
                 await websocket.send_json({

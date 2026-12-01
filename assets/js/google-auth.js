@@ -29,13 +29,13 @@ function loadGoogleSdk() {
     return googleSdk;
 }
 
-export function renderGoogleButton(containerId, { onSuccess, onError } = {}) {
+export function renderGoogleButton(containerId, { onSuccess, onError, onCredential } = {}) {
     const configId = window.APP_CONFIG?.GOOGLE_CLIENT_ID;
     const clientId = typeof configId === 'string' ? configId.trim() : '';
     const container = document.getElementById(containerId);
     if (!container || clientId.startsWith('REPLACE_WITH_') ||
         !/^[a-z0-9_-]+\.apps\.googleusercontent\.com$/i.test(clientId)) return;
-    const button = { container, onSuccess, onError };
+    const button = { container, onSuccess, onError, onCredential };
     activeButton = button;
 
     loadGoogleSdk().then((identity) => {
@@ -63,6 +63,10 @@ async function handleCredential({ credential }) {
     const button = activeButton;
     if (!button?.container.isConnected) return;
     try {
+        if (button.onCredential) {
+            button.onCredential(credential);
+            return;
+        }
         await authApi.googleLogin(credential);
         const user = await login();
         if (activeButton === button) button.onSuccess?.(user);

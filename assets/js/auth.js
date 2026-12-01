@@ -42,8 +42,9 @@ export async function login() {
 }
 
 export async function logout() {
+    const version = sessionVersion;
     await authApi.logout();
-    setCurrentUser(null);
+    if (version === sessionVersion) setCurrentUser(null);
 }
 
 if (typeof window !== 'undefined') {

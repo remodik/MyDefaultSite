@@ -108,12 +108,19 @@ export const authApi = {
         });
     },
     
+    async linkGoogle(credential, password) {
+        return apiRequest('/api/auth/google/link', {
+            method: 'POST',
+            body: JSON.stringify({ credential, password }),
+        });
+    },
+
     async getMe(options) {
         return apiRequest('/api/auth/me', options);
     },
 
     async logout() {
-        return apiRequest('/api/auth/logout', { method: 'POST' });
+        return apiRequest('/api/auth/logout', { method: 'POST', signal: AbortSignal.timeout(10000) });
     },
     
     async requestPasswordReset(email) {

@@ -19,6 +19,7 @@ import, since ``server`` imports the licensing routers.
 
 from __future__ import annotations
 
+import secrets
 from datetime import timedelta
 
 import jwt
@@ -26,8 +27,8 @@ from core.security import (
     ALGORITHM,
     PORTAL_SESSION_COOKIE,
     SECRET_KEY,
-    request_token,
-    session_subject,
+    get_current_user_model,
+    is_revoked,
 )
 from core.time import utc_now
 from database import User, get_session
@@ -40,28 +41,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 PORTAL_TOKEN_TYPE = "lic_portal"
 PORTAL_TOKEN_TTL_HOURS = 24 * 7
-
 portal_scheme = HTTPBearer(auto_error=False)
 
-
-async def get_current_admin(
-    request: Request,
-    session: AsyncSession = Depends(get_session),
-) -> User:
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-    try:
-        user_id = session_subject(request_token(request))
-    except JWTError as exc:
-        raise credentials_exception from exc
-
-    result = await session.execute(select(User).where(User.id == user_id))
-    user = result.scalar_one_or_none()
-    if user is None:
-        raise credentials_exception
+async def get_current_admin(user: User = Depends(get_current_user_model)) -> User:
     if user.role != "admin":
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required")
     return user
@@ -78,10 +60,22 @@ def create_portal_token(client_id: int, token_version: str) -> str:
     """
     expires_at = utc_now() + timedelta(hours=PORTAL_TOKEN_TTL_HOURS)
     return jwt.encode(
-        {"sub": str(client_id), "typ": PORTAL_TOKEN_TYPE, "exp": expires_at, "token_version": token_version},
+        {"sub": str(client_id), "typ": PORTAL_TOKEN_TYPE, "exp": expires_at,
+         "token_version": token_version, "jti": secrets.token_hex(16)},
         SECRET_KEY,
         algorithm=ALGORITHM,
     )
+
+
+def portal_session_claims(token: str | None) -> dict:
+    if not token:
+        raise JWTError("Missing portal session")
+    claims = jwt.decode(
+        token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub", "token_version"]}
+    )
+    if claims.get("typ") != PORTAL_TOKEN_TYPE:
+        raise JWTError("Invalid portal session")
+    return claims
 
 
 async def get_current_portal_client(
@@ -96,18 +90,10 @@ async def get_current_portal_client(
         headers={"WWW-Authenticate": "Bearer"},
     )
     token = request.cookies.get(PORTAL_SESSION_COOKIE) or (credentials.credentials if credentials else None)
-    if token is None:
-        raise credentials_exception
-
     try:
-        payload = jwt.decode(
-            token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub", "token_version"]}
-        )
+        payload = portal_session_claims(token)
     except JWTError as exc:  # bad signature, or expired
         raise credentials_exception from exc
-
-    if payload.get("typ") != PORTAL_TOKEN_TYPE:
-        raise credentials_exception
 
     raw_id = payload.get("sub")
     try:
@@ -115,11 +101,13 @@ async def get_current_portal_client(
     except (TypeError, ValueError) as exc:
         raise credentials_exception from exc
 
-    client = await session.get(LicClient, client_id)
-    if client is None:  # client deleted since the token was issued
+    result = await session.execute(select(LicClient, is_revoked(token)).where(LicClient.id == client_id))
+    row = result.one_or_none()
+    if row is None:
         raise credentials_exception
+    client, revoked = row
     require_active_portal_client(client)
-    if payload["token_version"] != client.token_version:
+    if revoked or payload["token_version"] != client.token_version:
         raise credentials_exception
     return client
 

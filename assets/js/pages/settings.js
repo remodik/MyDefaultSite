@@ -1,4 +1,5 @@
-import { meApi, resolveApiUrl } from '../api.js';
+import { authApi, meApi, resolveApiUrl } from '../api.js';
+import { renderGoogleButton } from '../google-auth.js';
 import { applyUserAccentColor, escapeHtml, showToast } from '../utils.js';
 
 const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
@@ -78,6 +79,7 @@ async function loadSettings(view) {
         const profile = await meApi.getProfile();
         if (!view.isMounted) return;
         fillForm(profile);
+        if (profile.can_link_google) mountGoogleLink(view);
         loadingEl.classList.add('hidden');
         bodyEl.classList.remove('hidden');
     } catch (error) {
@@ -93,6 +95,55 @@ async function loadSettings(view) {
         bodyEl.classList.remove('hidden');
         showToast(error?.message || 'Ошибка загрузки настроек', 'error');
     }
+}
+
+function mountGoogleLink(view) {
+    const section = document.getElementById('settings-google-link');
+    const form = section.querySelector('form');
+    const status = section.querySelector('[role="status"]');
+    const submit = form.querySelector('button');
+    let credential;
+    const disposeButton = renderGoogleButton('settings-google-button', {
+        onCredential: (value) => {
+            if (submit.disabled) return;
+            credential = value;
+            status.textContent = '';
+            form.hidden = false;
+            form.elements.password.focus();
+        },
+        onError: (error) => { status.textContent = error.message; },
+    });
+    if (!disposeButton) return;
+    section.hidden = false;
+    const onSubmit = async (event) => {
+        event.preventDefault();
+        if (!credential || submit.disabled) return;
+        submit.disabled = true;
+        try {
+            await authApi.linkGoogle(credential, form.elements.password.value);
+            if (!view.isMounted) return;
+            disposeButton();
+            section.querySelector('#settings-google-button').remove();
+            form.hidden = true;
+            status.textContent = 'Аккаунт Google подключён.';
+        } catch (error) {
+            if (view.isMounted) {
+                form.hidden = true;
+                status.textContent = `${error.message} Выберите аккаунт Google ещё раз.`;
+            }
+        } finally {
+            credential = undefined;
+            form.reset();
+            submit.disabled = false;
+        }
+    };
+    form.addEventListener('submit', onSubmit);
+    view.disposeGoogleLink = () => {
+        disposeButton();
+        form.removeEventListener('submit', onSubmit);
+        credential = undefined;
+        form.reset();
+    };
 }
 
 function validateAvatar(file) {
@@ -281,6 +332,17 @@ export function render() {
                             </button>
                         </div>
                     </form>
+                    <section id="settings-google-link" hidden>
+                        <h2>Вход через Google</h2>
+                        <p>Выберите Google-аккаунт с тем же email и подтвердите пароль сайта.</p>
+                        <div id="settings-google-button"></div>
+                        <form class="v1-form" hidden>
+                            <label class="v1-label" for="settings-link-password">Текущий пароль сайта</label>
+                            <input class="v1-input" id="settings-link-password" name="password" type="password" autocomplete="current-password" required>
+                            <button type="submit" class="v1-btn">Подключить Google</button>
+                        </form>
+                        <p role="status"></p>
+                    </section>
                 </div>
             </div>
         </div>
@@ -311,7 +373,10 @@ export function mount() {
 }
 
 export function unmount() {
-    if (activeView) activeView.isMounted = false;
+    if (activeView) {
+        activeView.isMounted = false;
+        activeView.disposeGoogleLink?.();
+    }
     activeView = null;
     formEl?.removeEventListener('submit', submitHandler);
     avatarInputEl?.removeEventListener('change', avatarChangeHandler);

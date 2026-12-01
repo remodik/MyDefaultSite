@@ -1,5 +1,4 @@
 import asyncio
-import random
 import re
 import secrets
 import string
@@ -21,6 +20,7 @@ from auth.profiles import (
 )
 from auth.schemas import (
     GoogleAuthPayload,
+    GoogleLinkPayload,
     PasswordReset,
     PasswordResetRequest,
     ProfileUpdatePayload,
@@ -46,8 +46,12 @@ from core.security import (
     get_current_user,
     get_current_user_model,
     get_password_hash,
+    request_token,
+    revoke_session,
+    token_digest,
     user_to_public_dict,
     verify_password,
+    web_session_claims,
 )
 from core.time import utc_now
 from database import PasswordReset as PasswordResetModel
@@ -56,7 +60,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from google.auth.transport import requests as google_auth_requests
 from google.oauth2 import id_token as google_id_token
 from image_uploads import IMAGE_UPLOAD_OPENAPI, image_upload
-from sqlalchemy import select
+from jwt import InvalidTokenError
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from vault.config import login_rate_limit
 
@@ -69,10 +75,10 @@ def generate_reset_token() -> str:
     return secrets.token_urlsafe(32)
 
 
-def generate_random_password(length: int = 8) -> str:
+def generate_random_password(length: int = 20) -> str:
     chars = string.ascii_letters + string.digits
     chars += "!@#$%^&*"
-    return "".join(random.choices(chars, k=length))
+    return "".join(secrets.choice(chars) for _ in range(length))
 
 
 def mask_email(email: str) -> str:
@@ -186,7 +192,7 @@ def _password_login_limits() -> str:
 
 def _start_web_session(response: Response, user: User) -> dict[str, Any]:
     lifetime = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    token = create_access_token(data={"sub": user.id}, expires_delta=lifetime)
+    token = create_access_token(data={"sub": user.id, "auth_version": user.auth_version}, expires_delta=lifetime)
     response.set_cookie(SESSION_COOKIE, token, max_age=int(lifetime.total_seconds()), **COOKIE_OPTIONS)
     return {"user": user_to_public_dict(user)}
 
@@ -196,6 +202,8 @@ def _start_web_session(response: Response, user: User) -> dict[str, Any]:
 async def register(
     request: Request, response: Response, user: UserCreate, session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    if len(user.password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Password must be at most 72 bytes")
     await ensure_db_connection(session)
 
     result = await session.execute(select(User).where(User.username == user.username))
@@ -258,27 +266,24 @@ async def login(
 
 async def _unique_username_from_email(session: AsyncSession, email: str) -> str:
     base = re.sub(r"[^a-zA-Z0-9_]", "", email.split("@")[0]).lower() or "user"
-    candidate = base
     suffix = 0
     while True:
+        suffix_text = str(suffix) if suffix else ""
+        candidate = base[:50 - len(suffix_text)] + suffix_text
         result = await session.execute(select(User).where(User.username == candidate))
         if not result.scalar_one_or_none():
             return candidate
         suffix += 1
-        candidate = f"{base}{suffix}"
 
 
-@router.post(path="/api/auth/google", response_model=WebSessionResponse)
-async def google_login(
-    payload: GoogleAuthPayload, response: Response, session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
+async def _verified_google_identity(credential: str) -> dict[str, Any]:
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(status_code=500, detail="Google login is not configured")
 
     try:
         idinfo = await asyncio.to_thread(
             google_id_token.verify_oauth2_token,
-            payload.credential,
+            credential,
             google_auth_requests.Request(),
             GOOGLE_CLIENT_ID,
         )
@@ -287,7 +292,15 @@ async def google_login(
 
     if idinfo.get("email_verified") is not True:
         raise HTTPException(status_code=403, detail="Google email is not verified")
+    return idinfo
 
+
+@router.post(path="/api/auth/google", response_model=WebSessionResponse)
+@limiter.limit("10/minute;30/hour")
+async def google_login(
+    request: Request, payload: GoogleAuthPayload, response: Response, session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    idinfo = await _verified_google_identity(payload.credential)
     await ensure_db_connection(session)
 
     google_id = idinfo["sub"]
@@ -296,15 +309,17 @@ async def google_login(
     result = await session.execute(select(User).where(User.google_id == google_id))
     db_user = result.scalar_one_or_none()
 
-    if not db_user and email:
-        result = await session.execute(select(User).where(User.email == email))
-        db_user = result.scalar_one_or_none()
-        if db_user:
-            db_user.google_id = google_id
-
-    if not db_user:
+    if db_user is None:
         if not email:
             raise HTTPException(status_code=400, detail="Google account has no email")
+        existing_email = await session.scalar(
+            select(User.id).where(func.lower(User.email) == email.lower()).limit(1)
+        )
+        if existing_email is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="Войдите по паролю и подключите Google в настройках. Если забыли пароль, используйте его сброс.",
+            )
         user_id = str(uuid.uuid4())
         username = await _unique_username_from_email(session, email)
         db_user = User(
@@ -330,14 +345,55 @@ async def google_login(
             )
         )
 
-    await session.commit()
-    await session.refresh(db_user)
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="Не удалось создать аккаунт. Повторите вход.") from exc
 
     return _start_web_session(response, db_user)
 
 
+@router.post(path="/api/auth/google/link", status_code=204)
+@limiter.limit(_password_login_limits)
+async def link_google(
+    request: Request,
+    payload: GoogleLinkPayload,
+    user: User = Depends(get_current_user_model),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    password_hash = user.password_hash
+    if len(payload.password.encode("utf-8")) > 72 or not password_hash or not await asyncio.to_thread(
+        verify_password, payload.password, password_hash,
+    ):
+        raise HTTPException(status_code=403, detail="Неверный пароль текущего аккаунта")
+    idinfo = await _verified_google_identity(payload.credential)
+    if not user.email or user.email.lower() != (idinfo.get("email") or "").lower():
+        raise HTTPException(status_code=409, detail="Адрес Google должен совпадать с адресом аккаунта")
+    google_id = idinfo["sub"]
+    try:
+        result = await session.execute(
+            update(User).where(
+                User.id == user.id,
+                User.email == user.email,
+                User.password_hash == password_hash,
+                (User.google_id.is_(None) | (User.google_id == google_id)),
+            ).values(google_id=google_id)
+        )
+        if result.rowcount != 1:
+            raise HTTPException(status_code=409, detail="Аккаунт уже связан с другим Google или изменился")
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(status_code=409, detail="Этот аккаунт Google уже связан с другим профилем") from exc
+
+
 @router.post(path="/api/auth/logout", status_code=204)
-async def logout(request: Request) -> Response:
+async def logout(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    token = request_token(request)
+    with suppress(InvalidTokenError):
+        claims = web_session_claims(token)
+        await revoke_session(session, token, int(claims["exp"]))
     response = Response(status_code=204)
     if SESSION_COOKIE in request.cookies:
         response.delete_cookie(SESSION_COOKIE, **COOKIE_OPTIONS)
@@ -361,7 +417,11 @@ async def get_my_profile(
 ) -> dict[str, Any]:
     await ensure_db_connection(session)
     profile = await get_or_create_profile(session, current_user)
-    return profile_to_dict(current_user, profile)
+    return {
+        **profile_to_dict(current_user, profile),
+        "can_link_google": bool(GOOGLE_CLIENT_ID and current_user.email and current_user.password_hash
+                                and not current_user.google_id),
+    }
 
 
 @router.put(path="/api/me/profile")
@@ -525,10 +585,12 @@ async def request_password_reset(
 ) -> dict[str, Any]:
     await ensure_db_connection(session)
 
+    email = payload.email.strip()
     result = await session.execute(
-        select(User).where(User.email == payload.email)
+        select(User).where(func.lower(User.email) == email.lower()).order_by((User.email == email).desc()).limit(2)
     )
-    user = result.scalar_one_or_none()
+    matches = result.scalars().all()
+    user = matches[0] if matches and (len(matches) == 1 or matches[0].email == email) else None
 
     if not user:
         return {
@@ -542,7 +604,7 @@ async def request_password_reset(
     reset = PasswordResetModel(
         id=reset_id,
         user_id=user.id,
-        code=reset_token,
+        code="sha256:" + token_digest(reset_token),
         created_at=utc_now(),
         expires_at=expires_at,
         used=False,
@@ -561,59 +623,66 @@ async def request_password_reset(
 
 
 @router.get(path="/api/auth/password-reset/verify")
+@limiter.limit("15/minute;45/hour")
 async def verify_reset_token(
+    request: Request,
     token: str,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    await ensure_db_connection(session)
-
-    result = await session.execute(
-        select(PasswordResetModel).where(
-            PasswordResetModel.code == token,
-            PasswordResetModel.used.is_(False),
-        )
-    )
-    reset_request = result.scalar_one_or_none()
-
-    if not reset_request:
-        raise HTTPException(status_code=400, detail="Недействительная или истёкшая ссылка")
-
-    if utc_now() > reset_request.expires_at:
-        raise HTTPException(status_code=400, detail="Срок действия ссылки истёк")
-
+    await _active_reset(session, token)
     return {"valid": True}
 
 
-@router.post(path="/api/auth/password-reset")
-async def reset_password(
-    reset: PasswordReset,
-    session: AsyncSession = Depends(get_session)
-) -> dict[str, Any]:
+async def _active_reset(session: AsyncSession, token: str) -> PasswordResetModel:
     await ensure_db_connection(session)
-
-    result = await session.execute(
+    reset_request = await session.scalar(
         select(PasswordResetModel).where(
-            PasswordResetModel.code == reset.token,
+            PasswordResetModel.code == "sha256:" + token_digest(token),
             PasswordResetModel.used.is_(False),
         )
     )
-    reset_request = result.scalar_one_or_none()
-
-    if not reset_request:
+    if reset_request is None or reset_request.expires_at <= utc_now():
         raise HTTPException(status_code=400, detail="Недействительная или истёкшая ссылка")
+    return reset_request
 
-    if utc_now() > reset_request.expires_at:
-        raise HTTPException(status_code=400, detail="Срок действия ссылки истёк")
 
-    user = await session.get(User, reset_request.user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
+async def invalidate_reset_links(session: AsyncSession, user_id: str) -> None:
+    await session.execute(update(PasswordResetModel).where(
+        PasswordResetModel.user_id == user_id, PasswordResetModel.used.is_(False),
+    ).values(used=True))
 
+
+@router.post(path="/api/auth/password-reset")
+@limiter.limit("5/minute;20/hour")
+async def reset_password(
+    request: Request, reset: PasswordReset, session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
     if len(reset.new_password) < 6:
         raise HTTPException(status_code=400, detail="Пароль должен быть не менее 6 символов")
+    if len(reset.new_password.encode("utf-8")) > 72:
+        raise HTTPException(status_code=400, detail="Пароль должен занимать не более 72 байт")
 
-    user.password_hash = get_password_hash(reset.new_password)
-    reset_request.used = True
+    active = await _active_reset(session, reset.token)
+    user = await session.get(User, active.user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+    password_hash = await asyncio.to_thread(get_password_hash, reset.new_password)
+    # Serialize password changes on the user row before touching reset rows.
+    result = await session.execute(update(User).where(
+        User.id == user.id, User.auth_version == user.auth_version,
+    ).values(password_hash=password_hash, auth_version=secrets.token_hex(16)))
+    if result.rowcount != 1:
+        raise HTTPException(status_code=400, detail="Недействительная или истёкшая ссылка")
+    consumed = await session.execute(update(PasswordResetModel).where(
+        PasswordResetModel.id == active.id,
+        PasswordResetModel.used.is_(False),
+        PasswordResetModel.expires_at > utc_now(),
+    ).values(used=True))
+    if consumed.rowcount != 1:
+        await session.rollback()
+        raise HTTPException(status_code=400, detail="Недействительная или истёкшая ссылка")
+    await invalidate_reset_links(session, user.id)
     await session.commit()
 
     return {"message": "Пароль успешно изменён"}

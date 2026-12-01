@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock
@@ -124,26 +123,75 @@ def test_google_login_requires_verified_email(api, monkeypatch, claims):
     session.commit.assert_not_awaited()
 
 
-def test_google_login_links_verified_email(api, monkeypatch):
-    client, session = api
-    user = User(
-        id="test-user", username="testuser", email="user@example.com", role="user", created_at=datetime.now(),
-    )
-    session.execute.side_effect = [None, session.execute.return_value, Mock(scalar_one_or_none=Mock(return_value=user))]
+@pytest.fixture
+def google_identity(monkeypatch):
+    claims = {"sub": "google-site-test", "email": "google-link@example.com", "email_verified": True}
     monkeypatch.setattr(auth_routes, "GOOGLE_CLIENT_ID", "test-client-id")
-    monkeypatch.setattr(auth_routes.google_id_token, "verify_oauth2_token", Mock(return_value={
-        "sub": "google-test", "email": user.email, "email_verified": True,
-    }))
+    monkeypatch.setattr(auth_routes.google_id_token, "verify_oauth2_token", Mock(return_value=claims))
+    return claims
 
-    response = client.post("/api/auth/google", json={"credential": "test-credential"})
 
-    assert response.status_code == 200
-    assert response.json()["user"]["id"] == user.id
-    assert set(response.json()) == {"user"}
-    assert SESSION_COOKIE in response.cookies
-    assert "HttpOnly;" in response.headers["set-cookie"]
-    assert user.google_id == "google-test"
-    session.commit.assert_awaited_once()
+def test_google_link_requires_site_authentication_and_password(google_identity):
+    origin = {"Origin": "https://remod3.ru"}
+    password = "site-password"
+    body = {"credential": "test-credential", "password": password}
+    guest = TestClient(server.app, base_url="https://remod3.ru", client=("192.0.2.62", 12345))
+    with TestClient(server.app, base_url="https://remod3.ru", client=("192.0.2.61", 12345)) as owner:
+        created = owner.post("/api/auth/register", headers=origin, json={
+            "username": "google-link-local", "email": "Google-Link@example.com", "password": password,
+        })
+        assert created.status_code == 200
+        duplicate = guest.post("/api/auth/google", json={"credential": body["credential"]})
+        assert duplicate.status_code == 409
+        assert SESSION_COOKIE not in duplicate.cookies
+        assert guest.post("/api/auth/google/link", json=body).status_code == 401
+        assert owner.post("/api/auth/google/link", headers=origin, json={**body, "password": "other"}).status_code == 403
+        assert owner.post("/api/auth/google/link", headers={"Origin": "https://other.example"},
+                          json=body).status_code == 403
+
+        email = google_identity["email"]
+        google_identity["email"] = "other@example.com"
+        assert owner.post("/api/auth/google/link", headers=origin, json=body).status_code == 409
+        google_identity["email"] = email
+        assert owner.get("/api/me/profile").json()["can_link_google"] is True
+        assert owner.post("/api/auth/google/link", headers=origin, json=body).status_code == 204
+        assert owner.get("/api/me/profile").json()["can_link_google"] is False
+        linked = guest.post("/api/auth/google", json={"credential": body["credential"]})
+        assert linked.status_code == 200
+        assert linked.json() == created.json()
+        assert "HttpOnly;" in linked.headers["set-cookie"]
+        google_identity["sub"] = "different-google-identity"
+        assert owner.post("/api/auth/google/link", headers=origin, json=body).status_code == 409
+        assert guest.post("/api/auth/login", headers=origin, json={
+            "username": "google-link-local", "password": password,
+        }).json() == created.json()
+
+
+def test_google_login_creates_account_and_reuses_subject(google_identity):
+    email = "googlenew" * 7 + "@example.com"
+    google_identity.update(sub="google-new-test", email=email, name="New User")
+    with TestClient(server.app, base_url="https://remod3.ru", client=("192.0.2.63", 12345)) as client:
+        created = client.post("/api/auth/google", json={"credential": "test-credential"})
+        assert created.status_code == 200
+        assert created.json()["user"]["email"] == email
+        assert len(created.json()["user"]["username"]) <= 50
+        assert set(created.json()) == {"user"}
+        assert client.get("/api/me/profile").json()["display_name"] == "New User"
+        assert client.get("/api/me/profile").json()["can_link_google"] is False
+        google_identity["email"] = "changed@example.net"
+        again = client.post("/api/auth/google", headers={"Origin": "https://remod3.ru"},
+                            json={"credential": "test-credential"})
+        assert again.status_code == 200
+        assert again.json() == created.json()
+
+
+def test_google_login_rate_limit_stops_identity_verification(google_identity):
+    with TestClient(server.app, client=("192.0.2.64", 12345)) as client:
+        google_identity["email_verified"] = False
+        for _ in range(10):
+            assert client.post("/api/auth/google", json={"credential": "test-credential"}).status_code == 403
+        assert client.post("/api/auth/google", json={"credential": "test-credential"}).status_code == 429
+    assert auth_routes.google_id_token.verify_oauth2_token.call_count == 10
 
 
 def test_web_session_login_current_role_csrf_and_logout(api, monkeypatch):
@@ -152,6 +200,7 @@ def test_web_session_login_current_role_csrf_and_logout(api, monkeypatch):
     user = User(id="cookie-user", username="cookieuser", role="user", password_hash="test-hash")
     session.execute.return_value = Mock(scalar_one_or_none=Mock(return_value=user))
     monkeypatch.setattr(auth_routes, "verify_password", lambda *_: True)
+    monkeypatch.setattr(auth_routes, "revoke_session", AsyncMock())
     origin = {"Origin": "https://remod3.ru"}
     login = {"username": "cookieuser", "password": "synthetic-password"}
 

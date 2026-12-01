@@ -28,21 +28,29 @@ from __future__ import annotations
 
 import io
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
 from core.limiter import client_ip as _client_ip
 from core.limiter import limiter
-from core.security import COOKIE_OPTIONS, PORTAL_SESSION_COOKIE
+from core.security import (
+    COOKIE_OPTIONS,
+    PORTAL_SESSION_COOKIE,
+    cookie_or_bearer,
+    revoke_session,
+)
 from core.time import utc_now
 from database import get_session
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
+from jwt import InvalidTokenError
 from licensing import crypto, security, service
 from licensing.deps import (
     PORTAL_TOKEN_TTL_HOURS,
     create_portal_token,
     get_current_portal_client,
+    portal_session_claims,
     require_active_portal_client,
 )
 from licensing.models import LicClient, LicLicense, LicProject, LicProjectFile
@@ -129,7 +137,11 @@ async def portal_login(
 
 
 @portal_router.post("/logout", status_code=204)
-async def portal_logout(request: Request) -> Response:
+async def portal_logout(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
+    token = cookie_or_bearer(request, PORTAL_SESSION_COOKIE)
+    with suppress(InvalidTokenError):
+        claims = portal_session_claims(token)
+        await revoke_session(session, token, int(claims["exp"]))
     response = Response(status_code=204)
     if PORTAL_SESSION_COOKIE in request.cookies:
         response.delete_cookie(PORTAL_SESSION_COOKIE, **COOKIE_OPTIONS)
